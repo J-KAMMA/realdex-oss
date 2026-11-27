@@ -23,6 +23,8 @@ import { createV01RecoveryIntent } from "./recovery-intent";
 import { verifyV01Candidate, type V01CandidateObservation } from "./candidate-reconciliation";
 import { REVIEWED_V01_CONFIGURATION, type ReviewedV01Configuration } from "./reviewed-profile";
 import { canCloseV01Operation, clearActiveV01Operation, readActiveV01Operation, saveActiveV01Operation, persistV01SendAttempt, withV01OperationLock, type ActiveV01Operation } from "./active-operation";
+import { readV01Market, type V01Market } from "./price-history";
+import { V01PriceChart } from "./V01PriceChart";
 import "./v01.css";
 
 type QuoteBundle = { route: RouteDescriptor; request: RouteQuoteRequest; quote: RouteQuote; fees: V01FeePlan; inputSymbol: string; outputSymbol: string };
@@ -46,6 +48,8 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
   const [historyArchive, setHistoryArchive] = useState<V01HistoryExport>();
   const [savedCopyConfirmed, setSavedCopyConfirmed] = useState(false);
   const [clock, setClock] = useState(Date.now());
+  const [market, setMarket] = useState<V01Market>(); const [chartState, setChartState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const marketRevision = useRef(0);
   const revision = useRef(0); const running = useRef(false); const connecting = useRef(false); const accountRef = useRef("");
   const runtime = useRef<ReturnType<typeof createV01Runtime> | undefined>(undefined); const provider = useRef<JsonRpcProvider | undefined>(undefined);
   const currentProfile = useRef<VerifiedV01Profile | undefined>(undefined);
@@ -92,6 +96,16 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
     currentProfile.current = undefined; setProfile(undefined); provider.current?.destroy(); provider.current = undefined;
     second ? setRpcB(value) : setRpcA(value);
   };
+  // Read-only chart data. It never touches the wallet, the operation lock or the error banner.
+  const loadMarket = async () => {
+    if (!configuration) return;
+    const version = ++marketRevision.current;
+    setChartState("loading");
+    try {
+      const next = await readV01Market({ endpoints: [rpcA, rpcB], pool: configuration.profile.pool.address, ambr: configuration.profile.tokens.ambr, jade: configuration.profile.tokens.jade });
+      if (marketRevision.current === version) { setMarket(next); setChartState("ready"); }
+    } catch { if (marketRevision.current === version) { setMarket(undefined); setChartState("error"); } }
+  };
   const verify = () => run(async () => {
     if (!configuration) throw new Error("V01_REVIEWED_PROFILE_REQUIRED");
     invalidateSession(); if (currentProfile.current) invalidateV01Profile(currentProfile.current);
@@ -102,6 +116,7 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
     if (revision.current !== version) throw new Error("V01_WALLET_CONTEXT_CHANGED");
     provider.current?.destroy(); provider.current = new JsonRpcProvider(rpcA.trim());
     currentProfile.current = next; setProfile(next); setNotice("対象ネットワーク・配置記録・プール・2トークンを照合しました。ウォレット接続や交換の許可ではありません。");
+    void loadMarket();
   });
   const connect = () => run(async () => {
     if (!profile || !provider.current || !wallets.selected || wallets.selection !== "explicit") throw new Error("V01_EXPLICIT_WALLET_SELECTION_REQUIRED");
@@ -261,6 +276,7 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
     <main id="main" className="v01-main">
       <section className="v01-intro"><h1>交換の前に、対象を確かめる。</h1>
         <details><summary>この版について</summary><p>検証専用のAMBRとJADEを、固定した1つのプールで交換します。本番資産向けサービスではありません。</p><p>WindowsのChrome＋MetaMask拡張、通常のEOAが今回の検証対象です。未監査のソフトウェアです。</p><p className="v01-help">初版の対応範囲</p><ul><li>対象: Base Sepolia / AMBR ⇄ JADE / 各18 decimals</li><li>接続: 明示的に選択したMetaMask候補のみ</li><li>対象外: 他チェーン、他ウォレット、任意トークン、ブリッジ、流動性操作、マルチホップ</li><li>トークンの価値や価格は保証しません。検証トークンは誰でもmintできる試験用コードです。</li></ul></details></section>
+      <V01PriceChart market={market} state={chartState} onRefresh={() => void loadMarket()} canRefresh={!!configuration && !!rpcA.trim() && !!rpcB.trim()} />
       <div className="v01-workspace">
         <section className={`v01-card v01-step${fresh ? " v01-done" : ""}`} aria-labelledby="verify-title"><h2 id="verify-title"><span className="v01-num" aria-hidden="true">{fresh ? "✓" : "1"}</span>固定対象を検証</h2>
           {!configuration && <p className="v01-warning" role="status">承認済みの配置記録が未設定です。現在は接続・承認・交換を開始できません。実測前のアドレスは使用しません。</p>}
@@ -299,7 +315,8 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
           {active && <p className="v01-warning">未解決または確認待ちの操作があります。新しい交換を始めず、下の履歴を照会してください。履歴がない場合も、ウォレット側の活動記録を確認するまで再送しないでください。</p>}
         </section>
         <div aria-live="polite" className="v01-notice">{busy ? "処理中です。重ねて実行しないでください。" : notice}</div>{error && <p className="v01-warning" role="alert">{error}</p>}
-        <section className="v01-card" aria-labelledby="history-title"><h2 id="history-title"><span className="v01-num" aria-hidden="true">4</span>保存した取引を照会</h2>
+      </div>
+        <section className="v01-card v01-history" aria-labelledby="history-title"><h2 id="history-title"><span className="v01-num" aria-hidden="true">4</span>保存した取引を照会</h2>
           <details><summary>照会のしくみ</summary><p className="v01-help">署名せず読み取りだけを行います。2確認を基準とし、ブロックへの取り込みを最終確定とは表示しません。</p>
           <p className="v01-help">置換履歴の操作終了時は、2つのRPCで送信元・nonce・取引内容とブロックを再照合します。キャンセルや別内容への置換は、元の交換の成功ではありません。交換の要求が残っている場合、承認の置換だけでは終了できません。</p></details>
           {relevant.length > 0 && <label>取引履歴<select value={record?.recoveryId ?? ""} disabled={busy} onChange={e => setSelectedRecord(e.target.value)}>{relevant.map(item => <option key={item.recoveryId} value={item.recoveryId}>{new Date(item.createdAt).toLocaleString()} · {item.source.symbol}→{item.destination.symbol} · {recoveryStatusLabel(item.stage, "ja")}</option>)}</select></label>}
@@ -312,7 +329,6 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
         {active && <V01CandidatePanel operation={active} role={selectedCandidateRole} hash={candidateHash} busy={busy} fresh={fresh}
           observation={fresh && candidateResult?.binding === JSON.stringify(active) ? candidateResult.observation : undefined}
           onRole={role => { clearCandidateResult(); setCandidateRole(role); }} onHash={hash => { clearCandidateResult(); setCandidateHash(hash); }} onVerify={verifyCandidate} onAdopt={adoptCandidate} />}
-      </div>
     </main><footer className="v01-footer">RealDEX · テストネット検証専用 · 実機・公開テストネットの受入は未完了</footer>
   </div>;
 }
