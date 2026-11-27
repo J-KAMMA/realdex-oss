@@ -345,6 +345,7 @@ function errorLabel(reason: unknown): string {
   if (code.startsWith("V01_HISTORY_")) return "選択した履歴が変わったか、控えの準備を確認できませんでした。履歴を確認してから操作し直してください。";
   if (code === "V01_CANDIDATE_ADOPTION_NOT_COMPLETED") return "履歴への保存を完了できませんでした。一部が保存されている場合もあります。操作ロックは解除していません。取引は再送せず、履歴を確認してハッシュの照合からやり直してください。承認が必要だった交換は、先に承認ハッシュを履歴へ保存してください。";
   if (isExplicitWalletRejection(reason)) return "ウォレットで拒否されました。未確定の操作がある場合は再送せず履歴を照会してください。";
+  if (code === "DEPLOYMENT_RECEIPT_UNAVAILABLE") return "どちらのRPCも配置時の取引記録を返しませんでした（古い記録を消すRPCです）。片方を過去の記録を持つRPC（例: https://sepolia.base.org）にしてください。";
   if (code === "WALLET_NETWORK_CHANGED") return "ウォレットとRPCをBase Sepolia（84532）に合わせてください。自動でネットワークは切り替えません。";
   if (/^V01_TOKEN_BALANCE_INSUFFICIENT/.test(code)) return "入力トークンの残高が足りません。数量を確認してください。";
   if (/^V01_GAS_BALANCE_INSUFFICIENT/.test(code)) return "手数料予算に必要なtest ETHが足りません。署名要求を停止しました。";

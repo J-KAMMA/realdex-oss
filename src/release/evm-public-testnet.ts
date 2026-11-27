@@ -123,6 +123,11 @@ export async function verifyPublicTestnetDeployment(
   const expectedChainId = PUBLIC_TESTNET_RELEASE_NETWORKS[manifest.network.caip2].chainId;
   const requiredBlock = Math.max(manifest.contracts.factory.blockNumber, manifest.contracts.router.blockNumber);
 
+  // Non-archive public hosts prune old receipts and answer null. A null receipt is
+  // "no evidence", not a contradiction: every receipt a host does return must match,
+  // at least one host must return both, and every host must still serve the pinned
+  // runtime code at the pinned addresses.
+  let receiptWitnesses = 0;
   const observations = await Promise.all(readers.map(async (reader): Promise<EvmDeploymentObservation> => {
     const [chainId, observedBlock, factoryCode, routerCode, factoryReceipt, routerReceipt] = await Promise.all([
       reader.chainId(), reader.blockNumber(), reader.code(manifest.contracts.factory.address), reader.code(manifest.contracts.router.address),
@@ -130,8 +135,9 @@ export async function verifyPublicTestnetDeployment(
     ]);
     if (chainId !== expectedChainId) throw new Error("DEPLOYMENT_RPC_CHAIN_MISMATCH");
     if (!Number.isSafeInteger(observedBlock) || observedBlock < requiredBlock) throw new Error("DEPLOYMENT_RPC_BEHIND");
-    assertReceipt(factoryReceipt, manifest.contracts.factory);
-    assertReceipt(routerReceipt, manifest.contracts.router);
+    if (factoryReceipt !== null) assertReceipt(factoryReceipt, manifest.contracts.factory);
+    if (routerReceipt !== null) assertReceipt(routerReceipt, manifest.contracts.router);
+    if (factoryReceipt !== null && routerReceipt !== null) receiptWitnesses += 1;
     const factoryCodeHash = runtimeHash(factoryCode);
     const routerCodeHash = runtimeHash(routerCode);
     if (factoryCodeHash !== manifest.contracts.factory.runtimeCodeHash || routerCodeHash !== manifest.contracts.router.runtimeCodeHash) throw new Error("DEPLOYMENT_RUNTIME_CODE_MISMATCH");
@@ -139,6 +145,7 @@ export async function verifyPublicTestnetDeployment(
   }));
 
   if (new Set(observations.map((item) => `${item.chainId}:${item.factoryCodeHash}:${item.routerCodeHash}`)).size !== 1) throw new Error("DEPLOYMENT_RPC_OBSERVATION_DIVERGED");
+  if (receiptWitnesses === 0) throw new Error("DEPLOYMENT_RECEIPT_UNAVAILABLE");
   return {
     status: "verified",
     releaseId: manifest.releaseId,

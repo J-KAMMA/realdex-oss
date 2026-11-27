@@ -92,6 +92,21 @@ describe("EVM public-testnet deployment release gate", () => {
     await expect(verifyPublicTestnetDeployment(manifest(), [reader("a"), reader("b", { factoryReceiptAddress: routerAddress })])).rejects.toThrow("DEPLOYMENT_RECEIPT_INVALID");
   });
 
+  it("treats a pruned (null) receipt as no evidence, but still needs one host that has both", async () => {
+    const pruned = (id: string, change: Parameters<typeof reader>[1] = {}): EvmDeploymentReader => ({ ...reader(id, change), deploymentReceipt: async () => null });
+    // One archive host plus one pruning host verifies.
+    await expect(verifyPublicTestnetDeployment(manifest(), [reader("archive"), pruned("pruning")], 1_800_000_000_000)).resolves.toMatchObject({ status: "verified" });
+    // No host holds the receipts: refused.
+    await expect(verifyPublicTestnetDeployment(manifest(), [pruned("a"), pruned("b")])).rejects.toThrow("DEPLOYMENT_RECEIPT_UNAVAILABLE");
+    // A pruning host must still serve the exact runtime code.
+    await expect(verifyPublicTestnetDeployment(manifest(), [reader("archive"), pruned("pruning", { routerCode: "0x6002" })])).rejects.toThrow("DEPLOYMENT_RUNTIME_CODE_MISMATCH");
+    // A returned receipt that contradicts the record still fails, even beside a good one.
+    await expect(verifyPublicTestnetDeployment(manifest(), [reader("archive"), reader("b", { routerReceiptStatus: "failed" })])).rejects.toThrow("DEPLOYMENT_RECEIPT_INVALID");
+    // A host with only one of the two receipts is not a witness.
+    const half: EvmDeploymentReader = { ...reader("half"), deploymentReceipt: async (tx) => tx === factoryTx ? { status: "success", contractAddress: factoryAddress, blockNumber: 100 } : null };
+    await expect(verifyPublicTestnetDeployment(manifest(), [half, pruned("b")])).rejects.toThrow("DEPLOYMENT_RECEIPT_UNAVAILABLE");
+  });
+
   it("refuses a chain that answers with the right number and the wrong contracts", async () => {
     // A local node can be told to report 84532, and since 2026-09-05 ours does.
     // Two readers pointed at it agree with each other and report the expected
