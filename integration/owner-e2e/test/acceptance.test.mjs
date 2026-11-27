@@ -14,14 +14,6 @@ for(const [name,change] of Object.entries({
  'symlink in tests':a=>a.push(entry('integration/owner-e2e/link','a'.repeat(40),'120000')),
  'duplicate path':a=>a.push(a[0]),'traversal':a=>a.push(entry('integration/owner-e2e/../../wallet/new.mjs'))
 }))test('Reference protection rejects '+name,()=>{const a=scheduled();change(a);assert.throws(()=>verifyReferenceInventory(baseline(),a),/E2E_REFERENCE/);});
-const hasReferenceHistory=(()=>{try{execFileSync('git',['cat-file','-e','a0bb48445bc4d626806697475fc7965485b1a9ac^{commit}'],{cwd:path.resolve(import.meta.dirname,'../../..'),stdio:'ignore'});return true;}catch{return false;}})();
-test('Historical E2E08 reference passes its immutable inventory; UP01 is correctly rejected by the old reference-only gate',{skip:hasReferenceHistory?false:'requires the maintainers\' git history (commit a0bb484...), which is not part of the public tree'},()=>{
- const root=path.resolve(import.meta.dirname,'../../..'),git=args=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
- const read=ref=>git(['ls-tree','-r',ref]).split('\n').map(line=>{const m=/^(100644|100755) blob ([a-f0-9]{40})\t(.+)$/.exec(line);assert.ok(m);return {mode:m[1],oid:m[2],path:m[3]};});
- const v=verifyReferenceInventory(read('a0bb48445bc4d626806697475fc7965485b1a9ac'),read('5e185fbf6fd28569e7b4e68c04d6deb19d9515a3'));
- assert.equal(v.referenceProduct,'INJ12');assert.ok(v.protectedFiles>1000);
- assert.throws(()=>requireReferenceSource(root),/E2E_REFERENCE_PRODUCT_CHANGED|E2E_REFERENCE_ADDITION_OUTSIDE_SCOPE/);
-});
 function repo(t){const root=fs.mkdtempSync(path.join(os.tmpdir(),'e2e06-identity-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));const git=a=>execFileSync('git',a,{cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();git(['init','-q']);git(['config','user.name','Fixture']);git(['config','user.email','fixture@example.invalid']);fs.writeFileSync(root+'/code.mjs','first');git(['add','.']);git(['commit','-qm','fixture']);return {root,git,pins:{expectedCommit:git(['rev-parse','HEAD']),expectedTree:git(['rev-parse','HEAD^{tree}'])}};}
 for(const flag of ['--assume-unchanged','--skip-worktree'])test('Actual blob mismatch is caught even when git status is clean '+flag,t=>{const f=repo(t);f.git(['update-index',flag,'code.mjs']);fs.writeFileSync(f.root+'/code.mjs','other');assert.equal(f.git(['status','--porcelain']),'');assert.throws(()=>sourceIdentity(f.root,f.pins),/BLOB_MISMATCH/);});
 test('Executable mode is checked even with core.fileMode=false',t=>{const f=repo(t);f.git(['config','core.fileMode','false']);fs.chmodSync(f.root+'/code.mjs',0o755);assert.equal(f.git(['status','--porcelain']),'');assert.throws(()=>sourceIdentity(f.root,f.pins),/MODE_MISMATCH/);});

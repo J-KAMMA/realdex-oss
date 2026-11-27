@@ -27,6 +27,10 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
+      - name: Install the locked dependencies
+        run: |
+          npm install --global pnpm@11.25.0 --ignore-scripts
+          pnpm install --frozen-lockfile --ignore-scripts
       - name: Run all tests in the selected fixed suite
         run: node app/ci.mjs --suite '${{ matrix.suite }}' --jobs 1 --output ci-output
       - name: Save source-bound receipts (not private wallet state)

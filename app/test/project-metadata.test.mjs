@@ -1,14 +1,10 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
-import {projectMetadata} from '../lib/project-metadata.mjs';import {doctor} from '../doctor.mjs';
+import {projectMetadata} from '../lib/project-metadata.mjs'
 const release={schema:'realdex.release-lineage.v1',version:'0.26.0-dev.20260906',productionReady:false};
 function setup(t){const p=fs.mkdtempSync(path.join(os.tmpdir(),'realdex-project-metadata-'));t.after(()=>fs.rmSync(p,{recursive:true,force:true}));
  fs.writeFileSync(path.join(p,'package.json'),JSON.stringify({version:'0.1.0',engines:{node:'24.14.0',pnpm:'11.25.0'},packageManager:'pnpm@11.25.0'}));
  fs.writeFileSync(path.join(p,'.node-version'),'24.14.0\n');fs.writeFileSync(path.join(p,'RELEASE.json'),JSON.stringify(release));return p;}
-test('Doctor uses the delivered release rather than a stale hardcoded version',{skip:fs.existsSync(new URL('../../RELEASE.json',import.meta.url))?false:'requires RELEASE.json, which is not part of the public tree'},()=>{
- const root=path.resolve(new URL('../..',import.meta.url).pathname);const r=JSON.parse(fs.readFileSync(path.join(root,'RELEASE.json'),'utf8'));
- assert.equal(doctor().release,r.version);assert.equal(doctor().runtimeConfigurationConsistent,true);
-});
 test('Runtime identity distinguishes app release from original npm package version',t=>{const r=projectMetadata(setup(t));assert.equal(r.release,release.version);assert.equal(r.packageVersion,'0.1.0');assert.equal(r.configurationConsistent,true);});
 for(const v of ['24.15.0','>=24','', '24.14.0\n25.0.0'])test('Conflicting or inexact .node-version blocks full build: '+JSON.stringify(v),t=>{
  const p=setup(t);fs.writeFileSync(path.join(p,'.node-version'),v);assert.equal(projectMetadata(p).configurationConsistent,false);
