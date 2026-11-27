@@ -256,45 +256,52 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
   });
 
   return <div className="v01-app">
-    <header className="v01-header"><a href="#main" className="brand">RealDEX</a><span>v0.1 テストネット検証版</span></header>
+    <header className="v01-header"><a href="#main" className="brand">RealDEX</a>
+      <span className="v01-chips"><span className="v01-chip">Base Sepolia · 84532</span><span className="v01-chip v01-chip-warn">v0.1 テストネット検証版 · 未監査</span></span></header>
     <main id="main" className="v01-main">
-      <section className="v01-intro"><p className="eyebrow">BASE SEPOLIA · 84532</p><h1>交換の前に、<br />対象を確かめる。</h1><p>検証専用のAMBRとJADEを、固定した1つのプールで交換します。本番資産向けサービスではありません。</p><p>WindowsのChrome＋MetaMask拡張、通常のEOAが今回の検証対象です。未監査のソフトウェアです。</p><details><summary>初版の対応範囲</summary><ul><li>対象: Base Sepolia / AMBR ⇄ JADE / 各18 decimals</li><li>接続: 明示的に選択したMetaMask候補のみ</li><li>対象外: 他チェーン、他ウォレット、任意トークン、ブリッジ、流動性操作、マルチホップ</li><li>トークンの価値や価格は保証しません。検証トークンは誰でもmintできる試験用コードです。</li></ul></details></section>
+      <section className="v01-intro"><h1>交換の前に、対象を確かめる。</h1>
+        <details><summary>この版について</summary><p>検証専用のAMBRとJADEを、固定した1つのプールで交換します。本番資産向けサービスではありません。</p><p>WindowsのChrome＋MetaMask拡張、通常のEOAが今回の検証対象です。未監査のソフトウェアです。</p><p className="v01-help">初版の対応範囲</p><ul><li>対象: Base Sepolia / AMBR ⇄ JADE / 各18 decimals</li><li>接続: 明示的に選択したMetaMask候補のみ</li><li>対象外: 他チェーン、他ウォレット、任意トークン、ブリッジ、流動性操作、マルチホップ</li><li>トークンの価値や価格は保証しません。検証トークンは誰でもmintできる試験用コードです。</li></ul></details></section>
       <div className="v01-workspace">
-        <section className="v01-card" aria-labelledby="verify-title"><h2 id="verify-title">1. 固定対象を検証</h2>
+        <section className={`v01-card v01-step${fresh ? " v01-done" : ""}`} aria-labelledby="verify-title"><h2 id="verify-title"><span className="v01-num" aria-hidden="true">{fresh ? "✓" : "1"}</span>固定対象を検証</h2>
           {!configuration && <p className="v01-warning" role="status">承認済みの配置記録が未設定です。現在は接続・承認・交換を開始できません。実測前のアドレスは使用しません。</p>}
-          <label>公開RPC A<input value={rpcA} onChange={e => changeRpc(e.target.value, false)} disabled={busy} placeholder="https://…" autoComplete="off" spellCheck={false} /></label>
-          <label>公開RPC B（別ホスト）<input value={rpcB} onChange={e => changeRpc(e.target.value, true)} disabled={busy} placeholder="https://…" autoComplete="off" spellCheck={false} /></label>
-          <p className="v01-help">認証情報やAPIキーを含まない公開HTTPS URLだけを使用してください。入力は保存しません。</p>
-          <button disabled={busy || !configuration} onClick={verify}>配置記録とトークンを照合</button>
-          <p role="status">{fresh ? "照合済み（短時間のみ有効）" : profile ? "検証期限切れ。再検証してください。" : "未検証"}</p>
+          <div className="v01-row">
+            <label>公開RPC A<input value={rpcA} onChange={e => changeRpc(e.target.value, false)} disabled={busy} placeholder="https://…" autoComplete="off" spellCheck={false} /></label>
+            <label>公開RPC B（別ホスト）<input value={rpcB} onChange={e => changeRpc(e.target.value, true)} disabled={busy} placeholder="https://…" autoComplete="off" spellCheck={false} /></label>
+          </div>
+          <p className="v01-help v01-small">認証情報やAPIキーを含まない公開HTTPS URLだけを使用してください。入力は保存しません。</p>
+          <div className="v01-actions"><button disabled={busy || !configuration} onClick={verify}>配置記録とトークンを照合</button>
+            <p role="status" className="v01-state">{fresh ? "照合済み（短時間のみ有効）" : profile ? "検証期限切れ。再検証してください。" : "未検証"}</p></div>
           {configuration && <details><summary>固定したアドレスとリリース</summary><dl><dt>Release</dt><dd>{configuration.pin.releaseId}</dd><dt>Pool</dt><dd>{configuration.profile.pool.address}</dd><dt>AMBR</dt><dd>{configuration.profile.tokens.ambr}</dd><dt>JADE</dt><dd>{configuration.profile.tokens.jade}</dd></dl></details>}
         </section>
-        <section className="v01-card" aria-labelledby="wallet-title"><h2 id="wallet-title">2. ウォレットを選択・接続</h2>
+        <section className={`v01-card v01-step${account ? " v01-done" : ""}`} aria-labelledby="wallet-title"><h2 id="wallet-title"><span className="v01-num" aria-hidden="true">{account ? "✓" : "2"}</span>ウォレットを選択・接続</h2>
           <label>MetaMask候補<select value={wallets.selection === "explicit" ? wallets.selectedId ?? "" : ""} disabled={busy} onChange={e => { invalidateSession(); wallets.selectProvider(e.target.value); }}><option value="" disabled>自分で確認して選択</option>{wallets.providers.map(entry => <option key={entry.info.uuid} value={entry.info.uuid} disabled={!isV01WalletCandidate(entry)}>{entry.info.name}{isV01WalletCandidate(entry) ? "（自己申告）" : "（初版対象外）"}</option>)}</select></label>
-          <p className="v01-help">名前・識別子はウォレットの自己申告です。本物のMetaMaskであることを拡張機能側で確認してください。接続だけでは承認や交換を行いません。</p>
-          <button disabled={busy || !fresh || wallets.selection !== "explicit" || !isV01WalletCandidate(wallets.selected)} onClick={connect}>選択したウォレットに接続</button>
-          <p className="v01-address">{account || "未接続"}</p>
+          <p className="v01-help v01-small">名前・識別子はウォレットの自己申告です。本物のMetaMaskであることを拡張機能側で確認してください。接続だけでは承認や交換を行いません。</p>
+          <div className="v01-actions"><button disabled={busy || !fresh || wallets.selection !== "explicit" || !isV01WalletCandidate(wallets.selected)} onClick={connect}>選択したウォレットに接続</button>
+            <p className="v01-address v01-state">{account || "未接続"}</p></div>
         </section>
-        <section className="v01-card" aria-labelledby="swap-title"><h2 id="swap-title">3. 交換内容を確認</h2>
-          <label>交換方向<select value={reverse ? "reverse" : "forward"} disabled={busy} onChange={e => { setReverse(e.target.value === "reverse"); setBundle(undefined); }}><option value="forward">AMBR → JADE</option><option value="reverse">JADE → AMBR</option></select></label>
-          <label>支払数量（{reverse ? "JADE" : "AMBR"}）<input inputMode="decimal" value={amount} disabled={busy} onChange={e => { setAmount(e.target.value); setBundle(undefined); }} placeholder="0.0" /></label>
-          <label>スリッページ許容値（%・0〜5）<input inputMode="decimal" value={slippage} disabled={busy} onChange={e => { setSlippage(e.target.value); setBundle(undefined); }} /></label>
-          <p className="v01-help">残高: {balances ? `${formatUnits(reverse ? balances.jade : balances.ambr, 18)} ${reverse ? "JADE" : "AMBR"} / ${formatUnits(balances.gas, 18)} test ETH` : "未取得"}</p>
+        <section className="v01-card v01-swap" aria-labelledby="swap-title"><h2 id="swap-title"><span className="v01-num" aria-hidden="true">3</span>交換内容を確認</h2>
+          <div className="v01-row v01-row-wide">
+            <label>交換方向<select value={reverse ? "reverse" : "forward"} disabled={busy} onChange={e => { setReverse(e.target.value === "reverse"); setBundle(undefined); }}><option value="forward">AMBR → JADE</option><option value="reverse">JADE → AMBR</option></select></label>
+            <label className="v01-amount">支払数量（{reverse ? "JADE" : "AMBR"}）<input inputMode="decimal" value={amount} disabled={busy} onChange={e => { setAmount(e.target.value); setBundle(undefined); }} placeholder="0.0" /></label>
+          </div>
+          <label className="v01-inline">スリッページ許容値（%・0〜5）<input inputMode="decimal" value={slippage} disabled={busy} onChange={e => { setSlippage(e.target.value); setBundle(undefined); }} /></label>
+          <p className="v01-help v01-small">残高: {balances ? `${formatUnits(reverse ? balances.jade : balances.ambr, 18)} ${reverse ? "JADE" : "AMBR"} / ${formatUnits(balances.gas, 18)} test ETH` : "未取得"}</p>
           <button disabled={busy || !fresh || !account || !!active} onClick={quote}>見積りを取得</button>
           {bundle && <div className="v01-review">
             <dl><dt>支払</dt><dd>{formatUnits(bundle.request.amountInBaseUnits, 18)} {bundle.inputSymbol}</dd><dt>予想受取</dt><dd>{formatUnits(bundle.quote.expectedOutBaseUnits, 18)} {bundle.outputSymbol}</dd><dt>最低受取</dt><dd>{formatUnits(bundle.quote.minimumOutBaseUnits, 18)} {bundle.outputSymbol}</dd><dt>承認</dt><dd>{bundle.quote.authorization.type === "approval" ? `今回の${formatUnits(bundle.request.amountInBaseUnits, 18)} ${bundle.inputSymbol}のみ` : "現在のallowanceで足りています"}</dd><dt>交換手数料</dt><dd>{configuration ? `${configuration.profile.pool.feeBasisPoints} bp（${(configuration.profile.pool.feeBasisPoints / 100).toFixed(2)}%）· プールが受け取り、流動性提供者の持分になります。運営の取り分はありません` : "未確認"}</dd><dt>承認先・交換先</dt><dd>{bundle.route.sourceExecutionTarget}</dd><dt>受取先</dt><dd>{bundle.request.recipient}</dd><dt>期限</dt><dd>{new Date(bundle.quote.expiresAt).toLocaleTimeString()} {!validQuote && "（失効）"}</dd></dl>
             <p>手数料予算（合計）: {formatUnits(bundle.fees.totalBudget, 18)} test ETH</p>
             {bundle.fees.steps.map(step => <details key={step.role}><summary>{step.role === "approval" ? "承認" : "交換"}の費用予算: {formatUnits(step.totalBudget, 18)} test ETH</summary><dl><dt>L2実行予算</dt><dd>{formatUnits(step.l2Budget, 18)} test ETH</dd><dt>L1データ予算</dt><dd>{formatUnits(step.l1Budget, 18)} test ETH</dd><dt>Operator予算</dt><dd>{formatUnits(step.operatorBudget, 18)} test ETH</dd><dt>Gas limit</dt><dd>{step.gasLimit.toString()}</dd><dt>Max fee / gas</dt><dd>{formatUnits(step.maxFeePerGas, 9)} gwei</dd><dt>Priority fee / gas</dt><dd>{formatUnits(step.maxPriorityFeePerGas, 9)} gwei</dd><dt>Nonce</dt><dd>{step.nonce}</dd></dl></details>)}
-            <p>予算は確定手数料ではありません。gasは試算＋20%、L1とOperator費用は現在の照会値の2倍を確保します。送信直前に再検証し、予算を超える変化は再確認が必要です。ウォレット確認中の費用変化や、ウォレットでの設定変更までは固定できません。</p>
-            {bundle.fees.approvalSimulation && <p>交換gasは承認後を仮定した読み取りシミュレーションです。実際の承認や資産移動ではありません。承認後の送信前検証には仮置きを使いません。</p>}
-            <p>承認は資産の使用許可であり、交換とは別の取引です。承認後に停止するとallowanceが残る場合があります。L1データ費用を含む最終内容をウォレットで確認してください。送信後は取り消せるとは限りません。</p>
+            <details><summary>費用予算の考え方</summary><p>予算は確定手数料ではありません。gasは試算＋20%、L1とOperator費用は現在の照会値の2倍を確保します。送信直前に再検証し、予算を超える変化は再確認が必要です。ウォレット確認中の費用変化や、ウォレットでの設定変更までは固定できません。</p>
+            {bundle.fees.approvalSimulation && <p>交換gasは承認後を仮定した読み取りシミュレーションです。実際の承認や資産移動ではありません。承認後の送信前検証には仮置きを使いません。</p>}</details>
+            <p className="v01-caution">承認は資産の使用許可であり、交換とは別の取引です。承認後に停止するとallowanceが残る場合があります。L1データ費用を含む最終内容をウォレットで確認してください。送信後は取り消せるとは限りません。</p>
           </div>}
           <button className="v01-primary" disabled={busy || !validQuote || !!active} onClick={execute}>{bundle?.quote.authorization.type === "approval" ? "数量を承認して交換へ（ウォレットで2回確認）" : "確認した内容で交換"}</button>
           {active && <p className="v01-warning">未解決または確認待ちの操作があります。新しい交換を始めず、下の履歴を照会してください。履歴がない場合も、ウォレット側の活動記録を確認するまで再送しないでください。</p>}
         </section>
         <div aria-live="polite" className="v01-notice">{busy ? "処理中です。重ねて実行しないでください。" : notice}</div>{error && <p className="v01-warning" role="alert">{error}</p>}
-        <section className="v01-card" aria-labelledby="history-title"><h2 id="history-title">4. 保存した取引を照会</h2><p className="v01-help">署名せず読み取りだけを行います。2確認を基準とし、ブロックへの取り込みを最終確定とは表示しません。</p>
-          <p className="v01-help">置換履歴の操作終了時は、2つのRPCで送信元・nonce・取引内容とブロックを再照合します。キャンセルや別内容への置換は、元の交換の成功ではありません。交換の要求が残っている場合、承認の置換だけでは終了できません。</p>
+        <section className="v01-card" aria-labelledby="history-title"><h2 id="history-title"><span className="v01-num" aria-hidden="true">4</span>保存した取引を照会</h2>
+          <details><summary>照会のしくみ</summary><p className="v01-help">署名せず読み取りだけを行います。2確認を基準とし、ブロックへの取り込みを最終確定とは表示しません。</p>
+          <p className="v01-help">置換履歴の操作終了時は、2つのRPCで送信元・nonce・取引内容とブロックを再照合します。キャンセルや別内容への置換は、元の交換の成功ではありません。交換の要求が残っている場合、承認の置換だけでは終了できません。</p></details>
           {relevant.length > 0 && <label>取引履歴<select value={record?.recoveryId ?? ""} disabled={busy} onChange={e => setSelectedRecord(e.target.value)}>{relevant.map(item => <option key={item.recoveryId} value={item.recoveryId}>{new Date(item.createdAt).toLocaleString()} · {item.source.symbol}→{item.destination.symbol} · {recoveryStatusLabel(item.stage, "ja")}</option>)}</select></label>}
           {record ? <EvmSwapRecoveryCard locale="ja" record={record} busy={busy || !provider.current} error="" onRefresh={refresh} /> : <p>この固定プールの取引記録はまだありません。既存の別経路の記録は削除しません。</p>}
           {active && record && canCloseV01Operation(active, record) && <button disabled={busy} onClick={closeOperation}>照会済みの操作を終了し、新しい見積りへ</button>}
