@@ -21,9 +21,13 @@ function ticks(min: number, max: number, count: number): number[] {
   return out;
 }
 
-export function V01PriceChart(props: { market?: V01Market; state: "idle" | "loading" | "ready" | "error"; onRefresh: () => void; canRefresh: boolean }) {
+export type ChartMarketTab = { id: string; label: string; base: string; quote: string; readOnly: boolean };
+
+export function V01PriceChart(props: { market?: V01Market; state: "idle" | "loading" | "ready" | "error"; onRefresh: () => void; canRefresh: boolean;
+  tabs: ChartMarketTab[]; selected: string; onSelect: (id: string) => void; onLoadList: () => void; onLoadExample?: () => void; listError?: string }) {
   const { market, state } = props;
-  const [interval, setInterval_] = useState(3_600);
+  const tab = props.tabs.find(t => t.id === props.selected) ?? props.tabs[0];
+  const [interval, setInterval_] = useState(900);
   const [hover, setHover] = useState<number | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(800);
@@ -58,9 +62,14 @@ export function V01PriceChart(props: { market?: V01Market; state: "idle" | "load
 
   const empty = state === "idle" ? "⌁ 公開RPCを2つ入れて ↻" : state === "loading" ? "… 読み込み中" : state === "error" ? "✕ 2つのRPCから一致する記録を読めません" : !candles.length && last === null ? "○ 取引なし" : "";
 
-  return <section className="v01-chart" aria-label="AMBR/JADE 価格チャート">
+  return <section className="v01-chart" aria-label={`${tab.base}/${tab.quote} 価格チャート`}>
+    {props.tabs.length > 0 && <div className="v01-markets" role="tablist" aria-label="市場">{props.tabs.map(t =>
+      <button key={t.id} type="button" role="tab" aria-selected={t.id === tab.id} title={t.label} onClick={() => props.onSelect(t.id)}>{t.base}/{t.quote}{t.readOnly && <small> 表示のみ</small>}</button>)}
+      <button type="button" className="v01-addlist" title="市場の一覧（JSON）を読み込む" aria-label="市場の一覧を読み込む" onClick={props.onLoadList}>＋</button>
+      {props.onLoadExample && <button type="button" className="v01-addlist" title="同梱の例（Base の Uniswap V2）を読み込む" onClick={props.onLoadExample}>例</button>}
+      {props.listError && <span className="v01-down" role="alert">{props.listError}</span>}</div>}
     <div className="v01-chart-bar">
-      <strong className="v01-pair">AMBR<span>/</span>JADE</strong>
+      <strong className="v01-pair" title={tab.label}>{tab.base}<span>/</span>{tab.quote}</strong>
       <span className="v01-last">{last !== null ? fmt(last) : "—"}</span>
       {change !== null && <span className={change >= 0 ? "v01-up" : "v01-down"}>{change >= 0 ? "+" : ""}{(change * 100).toFixed(2)}%</span>}
       <span className="v01-intervals" role="group" aria-label="足の長さ">{INTERVALS.map(([label, seconds]) =>
@@ -69,7 +78,7 @@ export function V01PriceChart(props: { market?: V01Market; state: "idle" | "load
     </div>
     <div className="v01-ohlc" aria-live="off">{shown ? <>
       <span>始 <b>{fmt(shown.open)}</b></span><span>高 <b>{fmt(shown.high)}</b></span><span>安 <b>{fmt(shown.low)}</b></span>
-      <span>終 <b className={shown.close >= shown.open ? "v01-up" : "v01-down"}>{fmt(shown.close)}</b></span><span>量 <b>{fmt(shown.volume)}</b> AMBR</span></> : <span>JADE / AMBR · {market ? `直近${Math.max(1, Math.round((market.head - market.fromBlock) * 2 / 3600))}時間 · ` : ""}2つのRPCで一致した記録だけ</span>}</div>
+      <span>終 <b className={shown.close >= shown.open ? "v01-up" : "v01-down"}>{fmt(shown.close)}</b></span><span>量 <b>{fmt(shown.volume)}</b> {tab.base}</span></> : <span>{tab.quote} / {tab.base} · {market?.historyUnavailable ? "履歴はRPCが出さないため現在値のみ · " : market ? `直近${Math.max(1, Math.round((market.head - market.fromBlock) * 2 / 3600))}時間 · ` : ""}2つのRPCで一致した記録だけ</span>}</div>
     <div className="v01-chart-box" ref={box}>
       <svg width={width} height={HEIGHT} role="img" aria-label={empty || `ローソク足 ${candles.length}本`} onMouseLeave={() => setHover(null)}
         onMouseMove={e => { if (!view || !candles.length) return; const x = e.clientX - e.currentTarget.getBoundingClientRect().left; const i = Math.round((x - plotW) / view.slot + candles.length - 0.5); setHover(i >= 0 && i < candles.length ? i : null); }}>

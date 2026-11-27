@@ -24,7 +24,9 @@ import { verifyV01Candidate, type V01CandidateObservation } from "./candidate-re
 import { REVIEWED_V01_CONFIGURATION, type ReviewedV01Configuration } from "./reviewed-profile";
 import { canCloseV01Operation, clearActiveV01Operation, readActiveV01Operation, saveActiveV01Operation, persistV01SendAttempt, withV01OperationLock, type ActiveV01Operation } from "./active-operation";
 import { readV01Market, type V01Market } from "./price-history";
-import { V01PriceChart } from "./V01PriceChart";
+import { V01PriceChart, type ChartMarketTab } from "./V01PriceChart";
+import { parseMarketList, readV2Market, type V2MarketSpec } from "./uniswap-v2-market";
+import exampleMarketList from "./market-list.example.json";
 import "./v01.css";
 
 type QuoteBundle = { route: RouteDescriptor; request: RouteQuoteRequest; quote: RouteQuote; fees: V01FeePlan; inputSymbol: string; outputSymbol: string };
@@ -33,7 +35,8 @@ const HISTORY_UNREADABLE = "保存した履歴または未解決操作を読み�
 
 export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: { configuration?: ReviewedV01Configuration | null }) {
   const wallets = useEip6963Wallets();
-  const [rpcA, setRpcA] = useState(""); const [rpcB, setRpcB] = useState("");
+  // Well-known public Base Sepolia hosts as editable defaults; sepolia.base.org keeps old receipts.
+  const [rpcA, setRpcA] = useState("https://sepolia.base.org"); const [rpcB, setRpcB] = useState("https://base-sepolia-rpc.publicnode.com");
   const [profile, setProfile] = useState<VerifiedV01Profile>();
   const [account, setAccount] = useState("");
   const [amount, setAmount] = useState(""); const [reverse, setReverse] = useState(false); const [slippage, setSlippage] = useState("0.50");
@@ -50,6 +53,7 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
   const [clock, setClock] = useState(Date.now());
   const [market, setMarket] = useState<V01Market>(); const [chartState, setChartState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const marketRevision = useRef(0);
+  const [markets, setMarkets] = useState<V2MarketSpec[]>([]); const [chartMarket, setChartMarket] = useState("local"); const [listError, setListError] = useState("");
   const revision = useRef(0); const running = useRef(false); const connecting = useRef(false); const accountRef = useRef("");
   const runtime = useRef<ReturnType<typeof createV01Runtime> | undefined>(undefined); const provider = useRef<JsonRpcProvider | undefined>(undefined);
   const currentProfile = useRef<VerifiedV01Profile | undefined>(undefined);
@@ -97,15 +101,35 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
     second ? setRpcB(value) : setRpcA(value);
   };
   // Read-only chart data. It never touches the wallet, the operation lock or the error banner.
-  const loadMarket = async () => {
-    if (!configuration) return;
+  const loadMarket = async (target = chartMarket) => {
+    const external = markets.find(m => m.id === target);
+    if (!configuration && !external) return;
     const version = ++marketRevision.current;
     setChartState("loading");
     try {
-      const next = await readV01Market({ endpoints: [rpcA, rpcB], pool: configuration.profile.pool.address, ambr: configuration.profile.tokens.ambr, jade: configuration.profile.tokens.jade });
+      const next = external ? await readV2Market(external) : await readV01Market({ endpoints: [rpcA, rpcB], pool: configuration!.profile.pool.address, ambr: configuration!.profile.tokens.ambr, jade: configuration!.profile.tokens.jade });
       if (marketRevision.current === version) { setMarket(next); setChartState("ready"); }
     } catch { if (marketRevision.current === version) { setMarket(undefined); setChartState("error"); } }
   };
+  const selectChartMarket = (id: string) => { setChartMarket(id); setMarket(undefined); void loadMarket(id); };
+  const adoptMarketList = (value: unknown) => {
+    try { const list = parseMarketList(value); setMarkets(list); setListError(""); }
+    catch { setListError("✕ 一覧の形式が違います"); }
+  };
+  // The list is the user's own file. Nothing is fetched from a project server.
+  const loadMarketList = () => {
+    const picker = document.createElement("input"); picker.type = "file"; picker.accept = "application/json,.json";
+    picker.onchange = async () => {
+      const file = picker.files?.[0]; if (!file) return;
+      if (file.size > 100_000) { setListError("✕ 一覧が大きすぎます"); return; }
+      try { adoptMarketList(JSON.parse(await file.text())); } catch { setListError("✕ 一覧の形式が違います"); }
+    };
+    picker.click();
+  };
+  const autoLoaded = useRef(false);
+  useEffect(() => { if (autoLoaded.current || import.meta.env.MODE === "test") return; autoLoaded.current = true; void loadMarket("local"); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const chartTabs: ChartMarketTab[] = [{ id: "local", label: "AMBR/JADE · 検証用プール · Base Sepolia", base: "AMBR", quote: "JADE", readOnly: false },
+    ...markets.map(m => ({ id: m.id, label: m.label, base: m.base.symbol, quote: m.quote.symbol, readOnly: true }))];
   const verify = () => run(async () => {
     if (!configuration) throw new Error("V01_REVIEWED_PROFILE_REQUIRED");
     invalidateSession(); if (currentProfile.current) invalidateV01Profile(currentProfile.current);
@@ -274,9 +298,10 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
     <header className="v01-header"><a href="#main" className="brand">RealDEX</a>
       <span className="v01-chips"><span className="v01-chip">Base Sepolia · 84532</span><span className="v01-chip v01-chip-warn">v0.1 テストネット検証版 · 未監査</span></span></header>
     <main id="main" className="v01-main">
-      <section className="v01-intro"><h1>交換の前に、対象を確かめる。</h1>
+      <section className="v01-intro"><h1 className="v01-sr">RealDEX 交換</h1>
         <details><summary>この版について</summary><p>検証専用のAMBRとJADEを、固定した1つのプールで交換します。本番資産向けサービスではありません。</p><p>WindowsのChrome＋MetaMask拡張、通常のEOAが今回の検証対象です。未監査のソフトウェアです。</p><p className="v01-help">初版の対応範囲</p><ul><li>対象: Base Sepolia / AMBR ⇄ JADE / 各18 decimals</li><li>接続: 明示的に選択したMetaMask候補のみ</li><li>対象外: 他チェーン、他ウォレット、任意トークン、ブリッジ、流動性操作、マルチホップ</li><li>トークンの価値や価格は保証しません。検証トークンは誰でもmintできる試験用コードです。</li></ul></details></section>
-      <V01PriceChart market={market} state={chartState} onRefresh={() => void loadMarket()} canRefresh={!!configuration && !!rpcA.trim() && !!rpcB.trim()} />
+      <V01PriceChart market={market} state={chartState} onRefresh={() => void loadMarket()} canRefresh={chartMarket !== "local" || (!!configuration && !!rpcA.trim() && !!rpcB.trim())}
+        tabs={chartTabs} selected={chartMarket} onSelect={selectChartMarket} onLoadList={loadMarketList} onLoadExample={markets.length ? undefined : () => adoptMarketList(exampleMarketList)} listError={listError} />
       <div className="v01-workspace">
         <section className={`v01-card v01-step${fresh ? " v01-done" : ""}`} aria-labelledby="verify-title"><h2 id="verify-title"><span className="v01-num" aria-hidden="true">{fresh ? "✓" : "1"}</span>固定対象を検証</h2>
           {!configuration && <p className="v01-warning" role="status">承認済みの配置記録が未設定です。現在は接続・承認・交換を開始できません。実測前のアドレスは使用しません。</p>}
@@ -284,20 +309,21 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
             <label>公開RPC A<input value={rpcA} onChange={e => changeRpc(e.target.value, false)} disabled={busy} placeholder="https://…" autoComplete="off" spellCheck={false} /></label>
             <label>公開RPC B（別ホスト）<input value={rpcB} onChange={e => changeRpc(e.target.value, true)} disabled={busy} placeholder="https://…" autoComplete="off" spellCheck={false} /></label>
           </div>
-          <p className="v01-help v01-small">認証情報やAPIキーを含まない公開HTTPS URLだけを使用してください。入力は保存しません。</p>
+          <details className="v01-info"><summary aria-label="RPCについて">ⓘ</summary><p className="v01-help v01-small">認証情報やAPIキーを含まない公開HTTPS URLだけを使用してください。入力は保存しません。</p></details>
           <div className="v01-actions"><button disabled={busy || !configuration} onClick={verify}>配置記録とトークンを照合</button>
             <p role="status" className="v01-state">{fresh ? "照合済み（短時間のみ有効）" : profile ? "検証期限切れ。再検証してください。" : "未検証"}</p></div>
           {configuration && <details><summary>固定したアドレスとリリース</summary><dl><dt>Release</dt><dd>{configuration.pin.releaseId}</dd><dt>Pool</dt><dd>{configuration.profile.pool.address}</dd><dt>AMBR</dt><dd>{configuration.profile.tokens.ambr}</dd><dt>JADE</dt><dd>{configuration.profile.tokens.jade}</dd></dl></details>}
         </section>
         <section className={`v01-card v01-step${account ? " v01-done" : ""}`} aria-labelledby="wallet-title"><h2 id="wallet-title"><span className="v01-num" aria-hidden="true">{account ? "✓" : "2"}</span>ウォレットを選択・接続</h2>
           <label>MetaMask候補<select value={wallets.selection === "explicit" ? wallets.selectedId ?? "" : ""} disabled={busy} onChange={e => { invalidateSession(); wallets.selectProvider(e.target.value); }}><option value="" disabled>自分で確認して選択</option>{wallets.providers.map(entry => <option key={entry.info.uuid} value={entry.info.uuid} disabled={!isV01WalletCandidate(entry)}>{entry.info.name}{isV01WalletCandidate(entry) ? "（自己申告）" : "（初版対象外）"}</option>)}</select></label>
-          <p className="v01-help v01-small">名前・識別子はウォレットの自己申告です。本物のMetaMaskであることを拡張機能側で確認してください。接続だけでは承認や交換を行いません。</p>
+          <details className="v01-info"><summary aria-label="ウォレットについて">ⓘ</summary><p className="v01-help v01-small">名前・識別子はウォレットの自己申告です。本物のMetaMaskであることを拡張機能側で確認してください。接続だけでは承認や交換を行いません。</p></details>
           <div className="v01-actions"><button disabled={busy || !fresh || wallets.selection !== "explicit" || !isV01WalletCandidate(wallets.selected)} onClick={connect}>選択したウォレットに接続</button>
             <p className="v01-address v01-state">{account || "未接続"}</p></div>
         </section>
         <section className="v01-card v01-swap" aria-labelledby="swap-title"><h2 id="swap-title"><span className="v01-num" aria-hidden="true">3</span>交換内容を確認</h2>
           <div className="v01-row v01-row-wide">
             <label>交換方向<select value={reverse ? "reverse" : "forward"} disabled={busy} onChange={e => { setReverse(e.target.value === "reverse"); setBundle(undefined); }}><option value="forward">AMBR → JADE</option><option value="reverse">JADE → AMBR</option></select></label>
+            <button type="button" className="v01-flip" aria-label="交換方向を入れ替える" title="入れ替え" disabled={busy} onClick={() => { setReverse(!reverse); setBundle(undefined); }}>⇅</button>
             <label className="v01-amount">支払数量（{reverse ? "JADE" : "AMBR"}）<input inputMode="decimal" value={amount} disabled={busy} onChange={e => { setAmount(e.target.value); setBundle(undefined); }} placeholder="0.0" /></label>
           </div>
           <label className="v01-inline">スリッページ許容値（%・0〜5）<input inputMode="decimal" value={slippage} disabled={busy} onChange={e => { setSlippage(e.target.value); setBundle(undefined); }} /></label>

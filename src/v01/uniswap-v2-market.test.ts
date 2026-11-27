@@ -1,0 +1,60 @@
+import { describe, expect, it } from "vitest";
+import example from "./market-list.example.json";
+import { V2_SWAP_TOPIC, parseMarketList, readV2Market, v2SpotPrice, v2TradeFromLog } from "./uniswap-v2-market";
+
+const [weth] = parseMarketList(example);
+const pad = (v: bigint | string) => (typeof v === "string" ? v.slice(2).toLowerCase() : v.toString(16)).padStart(64, "0");
+const e = (n: number, d: number) => BigInt(Math.round(n * 1e6)) * 10n ** BigInt(d - 6);
+const swap = (block: number, in0: bigint, in1: bigint, out0: bigint, out1: bigint) => ({
+  blockNumber: "0x" + block.toString(16), logIndex: "0x0", transactionHash: "0x" + pad(BigInt(block)),
+  topics: [V2_SWAP_TOPIC, "0x" + pad(weth.factory), "0x" + pad(weth.factory)], data: "0x" + pad(in0) + pad(in1) + pad(out0) + pad(out1),
+});
+
+describe("Uniswap V2 read-only market", () => {
+  it("accepts the shipped example and refuses unknown fields, kinds and shared hosts", () => {
+    expect(parseMarketList(example).map(m => m.id)).toEqual(["base-univ2-weth-usdc", "base-univ2-cbbtc-weth", "base-univ2-cbbtc-usdc"]);
+    const clone = () => JSON.parse(JSON.stringify(example));
+    const extra = clone(); extra.markets[0].router = "0x" + "1".repeat(40);
+    expect(() => parseMarketList(extra)).toThrow("MARKET_LIST_ENTRY_INVALID");
+    const v3 = clone(); v3.markets[0].kind = "uniswap-v3";
+    expect(() => parseMarketList(v3)).toThrow("MARKET_LIST_KIND_UNSUPPORTED");
+    const sameHost = clone(); sameHost.markets[0].rpcs = ["https://mainnet.base.org", "https://mainnet.base.org/x"];
+    expect(() => parseMarketList(sameHost)).toThrow();
+    const local = clone(); local.markets[0].rpcs = ["https://mainnet.base.org", "http://127.0.0.1:8545"];
+    expect(() => parseMarketList(local)).toThrow();
+    const dup = clone(); dup.markets[1].id = dup.markets[0].id;
+    expect(() => parseMarketList(dup)).toThrow("MARKET_LIST_ENTRY_INVALID");
+  });
+
+  it("prices swaps in quote per base whichever side token0 is", () => {
+    // WETH is token0 on Base. Selling 2 WETH for 3,000 USDC is a sell at 1,500.
+    const sell = v2TradeFromLog(swap(10, e(2, 18), 0n, 0n, e(3000, 6)), weth, true, 10, 100)!;
+    expect(sell).toMatchObject({ side: "sell", price: 1500, volumeAmbr: 2 });
+    const buy = v2TradeFromLog(swap(9, 0n, e(1600, 6), e(1, 18), 0n), weth, true, 10, 100)!;
+    expect(buy).toMatchObject({ side: "buy", price: 1600, volumeAmbr: 1, time: 98 });
+    // Same trade seen with base as token1.
+    expect(v2TradeFromLog(swap(10, 0n, e(2, 18), e(3000, 6), 0n), weth, false, 10, 100)).toMatchObject({ side: "sell", price: 1500 });
+    // Ambiguous two-sided input is ignored rather than guessed.
+    expect(v2TradeFromLog(swap(10, e(1, 18), e(1, 6), 0n, e(1, 6)), weth, true, 10, 100)).toBeNull();
+  });
+
+  it("derives the spot price from reserves and decimals", () => {
+    const reserves = "0x" + pad(e(291.6, 18)) + pad(e(483_000, 6)) + pad(0n);
+    expect(v2SpotPrice(reserves, weth, true)).toBeCloseTo(1656.38, 1);
+  });
+
+  it("refuses a pair the factory does not map to the listed tokens", async () => {
+    const answer = (getPair: string): typeof fetch => (async (_url: string, init: RequestInit) => {
+      const { method, params } = JSON.parse(String(init.body));
+      const data = params?.[0]?.data as string | undefined;
+      const result = method === "eth_chainId" ? "0x2105" : method === "eth_blockNumber" ? "0x64" : method === "eth_getBlockByNumber" ? { timestamp: "0x3e8" } : method === "eth_getLogs" ? []
+        : data?.startsWith("0xe6a43905") ? "0x" + pad(getPair)
+        : data === "0x0dfe1681" ? "0x" + pad(weth.base.address) : data === "0xd21220a7" ? "0x" + pad(weth.quote.address)
+        : data === "0x313ce567" ? "0x" + pad(params[0].to === weth.base.address ? 18n : 6n)
+        : "0x" + pad(e(1, 18)) + pad(e(2000, 6)) + pad(0n);
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }));
+    }) as unknown as typeof fetch;
+    await expect(readV2Market(weth, answer(weth.pair))).resolves.toMatchObject({ lastPrice: 2000, trades: [] });
+    await expect(readV2Market(weth, answer("0x" + "9".repeat(40)))).rejects.toThrow("MARKET_IDENTITY_MISMATCH");
+  });
+});

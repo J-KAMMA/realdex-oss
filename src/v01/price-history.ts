@@ -7,7 +7,7 @@ import { assertDistinctPublicRpcEndpoints } from "../release/evm-json-rpc-reader
 
 export const SWAP_TOPIC = id("Swap(address,address,uint256,uint256,address)");
 export const BASE_BLOCK_SECONDS = 2;
-const SPANS = [10_000, 2_000, 200] as const;
+const SPANS = [10_000, 2_000, 200, 100] as const;
 const MAX_REQUESTS_PER_HOST = 30;
 const MAX_WINDOW = 60_000;
 const CONFIRMATIONS = 2;
@@ -15,9 +15,9 @@ const MAX_RESPONSE_BYTES = 2_000_000;
 
 export type V01Trade = { block: number; logIndex: number; tx: string; time: number; price: number; volumeAmbr: number; side: "buy" | "sell" };
 export type V01Candle = { time: number; open: number; high: number; low: number; close: number; volume: number };
-export type V01Market = { trades: V01Trade[]; lastPrice: number | null; head: number; fromBlock: number };
+export type V01Market = { trades: V01Trade[]; lastPrice: number | null; head: number; fromBlock: number; historyUnavailable?: boolean };
 
-type RawLog = { blockNumber: string; logIndex: string; transactionHash: string; topics: string[]; data: string; removed?: boolean };
+export type RawLog = { blockNumber: string; logIndex: string; transactionHash: string; topics: string[]; data: string; removed?: boolean };
 
 const word = (data: string, index: number) => BigInt("0x" + data.slice(2 + index * 64, 2 + (index + 1) * 64));
 const units = (value: bigint) => Number(value) / 1e18;
@@ -59,7 +59,8 @@ export function toCandles(trades: readonly V01Trade[], intervalSeconds: number):
   return candles;
 }
 
-async function rpc(endpoint: string, method: string, params: unknown[], fetchImpl: typeof fetch): Promise<unknown> {
+/** One JSON-RPC call: bounded time and size, credential-free, any error fails closed. */
+export async function rpc(endpoint: string, method: string, params: unknown[], fetchImpl: typeof fetch = fetch): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8_000);
   try {
@@ -72,52 +73,73 @@ async function rpc(endpoint: string, method: string, params: unknown[], fetchImp
   } catch { throw new Error("V01_PRICE_RPC_FAILED"); } finally { clearTimeout(timer); }
 }
 
-const hex = (value: number) => "0x" + value.toString(16);
+export const hex = (value: number) => "0x" + value.toString(16);
 
-async function getLogs(endpoint: string, pool: string, from: number, to: number, fetchImpl: typeof fetch): Promise<RawLog[]> {
-  const result = await rpc(endpoint, "eth_getLogs", [{ address: pool, topics: [SWAP_TOPIC], fromBlock: hex(from), toBlock: hex(to) }], fetchImpl);
+async function getLogs(endpoint: string, address: string, topic: string, from: number, to: number, fetchImpl: typeof fetch): Promise<RawLog[]> {
+  const result = await rpc(endpoint, "eth_getLogs", [{ address, topics: [topic], fromBlock: hex(from), toBlock: hex(to) }], fetchImpl);
   if (!Array.isArray(result)) throw new Error("V01_PRICE_RPC_FAILED");
   return result as RawLog[];
 }
 
 /** Largest block span this host accepts for eth_getLogs (public hosts differ: 200 to 10,000+). */
-async function probeSpan(endpoint: string, pool: string, head: number, fetchImpl: typeof fetch): Promise<number> {
+async function probeSpan(endpoint: string, address: string, topic: string, head: number, fetchImpl: typeof fetch): Promise<number> {
   for (const span of SPANS) {
-    try { await getLogs(endpoint, pool, Math.max(0, head - span + 1), head, fetchImpl); return span; } catch { /* try a smaller span */ }
+    try { await getLogs(endpoint, address, topic, Math.max(0, head - span + 1), head, fetchImpl); return span; } catch { /* try a smaller span */ }
   }
   throw new Error("V01_PRICE_RPC_FAILED");
 }
 
-async function readLogs(endpoint: string, pool: string, from: number, to: number, span: number, fetchImpl: typeof fetch): Promise<RawLog[]> {
+async function readLogs(endpoint: string, address: string, topic: string, from: number, to: number, span: number, fetchImpl: typeof fetch): Promise<RawLog[]> {
   const ranges: [number, number][] = [];
   for (let start = from; start <= to; start += span) ranges.push([start, Math.min(to, start + span - 1)]);
   const results: RawLog[][] = new Array(ranges.length);
   let next = 0;
   // At most six requests in flight per host.
   await Promise.all(Array.from({ length: Math.min(6, ranges.length) }, async () => {
-    while (next < ranges.length) { const i = next++; results[i] = await getLogs(endpoint, pool, ranges[i][0], ranges[i][1], fetchImpl); }
+    while (next < ranges.length) { const i = next++; results[i] = await withRetry(() => getLogs(endpoint, address, topic, ranges[i][0], ranges[i][1], fetchImpl)); }
   }));
   return results.flat();
 }
 
-/** Reads recent Swap events from two independent public RPC hosts and prices them in JADE per AMBR. */
-export async function readV01Market(input: { endpoints: readonly string[]; pool: string; ambr: string; jade: string; fetchImpl?: typeof fetch }): Promise<V01Market> {
+/** Public hosts rate-limit bursts; retry a read twice with a short back-off before failing closed. */
+async function withRetry<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await read(); } catch (error) { if (attempt >= 2) throw error; await new Promise(r => setTimeout(r, 400 * (attempt + 1))); }
+  }
+}
+
+export type AgreedLogWindow = { endpoints: string[]; logs: RawLog[]; head: number; headTime: number; fromBlock: number };
+
+/** Reads one contract's events of one topic from 2-4 independent hosts; only identical results are accepted. */
+export async function readAgreedLogs(input: { endpoints: readonly string[]; address: string; topic: string; fetchImpl?: typeof fetch }): Promise<AgreedLogWindow> {
   const fetchImpl = input.fetchImpl ?? fetch;
   const endpoints = assertDistinctPublicRpcEndpoints(input.endpoints);
   const heads = await Promise.all(endpoints.map(async endpoint => Number(BigInt(await rpc(endpoint, "eth_blockNumber", [], fetchImpl) as string))));
   const head = Math.min(...heads) - CONFIRMATIONS;
   if (!(head > 0)) throw new Error("V01_PRICE_RPC_FAILED");
-  const spans = await Promise.all(endpoints.map(endpoint => probeSpan(endpoint, input.pool, head, fetchImpl)));
+  const spans = await Promise.all(endpoints.map(endpoint => probeSpan(endpoint, input.address, input.topic, head, fetchImpl)));
   // Every host reads the same window; the host with the smallest span sets its length.
   const fromBlock = Math.max(0, head - Math.min(MAX_WINDOW, Math.min(...spans) * MAX_REQUESTS_PER_HOST) + 1);
   const block = await rpc(endpoints[0], "eth_getBlockByNumber", [hex(head), false], fetchImpl) as { timestamp?: string } | null;
   if (!block?.timestamp) throw new Error("V01_PRICE_RPC_FAILED");
-  const headTime = Number(BigInt(block.timestamp));
-  const sets = await Promise.all(endpoints.map((endpoint, i) => readLogs(endpoint, input.pool, fromBlock, head, spans[i], fetchImpl)));
-  const trades = agreedLogs(sets).map(log => tradeFromLog(log, input.ambr, input.jade, head, headTime)).filter((t): t is V01Trade => t !== null);
-  const reserves = await Promise.all(endpoints.map(endpoint => rpc(endpoint, "eth_call", [{ to: input.pool, data: "0x0902f1ac" }, hex(head)], fetchImpl)));
-  if (reserves.some(value => typeof value !== "string" || value.toLowerCase() !== String(reserves[0]).toLowerCase())) throw new Error("V01_PRICE_RPC_DIVERGENCE");
-  return { trades, lastPrice: spotPrice(reserves[0] as string, input.ambr, input.jade), head, fromBlock };
+  const sets = await Promise.all(endpoints.map((endpoint, i) => readLogs(endpoint, input.address, input.topic, fromBlock, head, spans[i], fetchImpl)));
+  return { endpoints, logs: agreedLogs(sets), head, headTime: Number(BigInt(block.timestamp)), fromBlock };
+}
+
+/** eth_call at a fixed block on every host; the answers must be byte-identical. */
+export async function agreedCall(endpoints: readonly string[], to: string, data: string, block: number, fetchImpl: typeof fetch = fetch): Promise<string> {
+  const results = await Promise.all(endpoints.map(endpoint => rpc(endpoint, "eth_call", [{ to, data }, hex(block)], fetchImpl)));
+  if (results.some(value => typeof value !== "string" || !/^0x[0-9a-f]*$/i.test(value) || value.toLowerCase() !== String(results[0]).toLowerCase())) throw new Error("V01_PRICE_RPC_DIVERGENCE");
+  return (results[0] as string).toLowerCase();
+}
+
+/** Reads recent Swap events from two independent public RPC hosts and prices them in JADE per AMBR. */
+export async function readV01Market(input: { endpoints: readonly string[]; pool: string; ambr: string; jade: string; fetchImpl?: typeof fetch }): Promise<V01Market> {
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const window = await readAgreedLogs({ endpoints: input.endpoints, address: input.pool, topic: SWAP_TOPIC, fetchImpl });
+  const trades = window.logs.map(log => tradeFromLog(log, input.ambr, input.jade, window.head, window.headTime)).filter((t): t is V01Trade => t !== null);
+  const reserves = await agreedCall(window.endpoints, input.pool, "0x0902f1ac", window.head, fetchImpl);
+  return { trades, lastPrice: spotPrice(reserves, input.ambr, input.jade), head: window.head, fromBlock: window.fromBlock };
 }
 
 /** Pool spot price in JADE per AMBR from getReserves(); token0 is the lower address. */

@@ -42,6 +42,18 @@ main.v01-main > :not(.v01-intro, .v01-chart, .v01-workspace) { grid-column:1; }
 .v01-lastline line { stroke:#a0ffb7; stroke-dasharray:4 3; } .v01-lastline rect { fill:#a0ffb7; } .v01-lastline text { fill:#082112; font-size:11px; font-weight:700; }
 .v01-cross { stroke:#8fae9b; stroke-dasharray:3 3; }
 .v01-workspace .v01-card { padding:.9rem 1rem; }
+.v01-sr { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+.v01-intro { justify-content:flex-end; }
+.v01-info { margin:.1rem 0 .4rem; }
+.v01-info > summary { display:inline-block; list-style:none; padding:0 .3rem; color:#8fae9b; font-size:.95rem; }
+.v01-info > summary::-webkit-details-marker { display:none; }
+.v01-info[open] > summary { color:#e9fff2; }
+.v01-markets { display:flex; flex-wrap:wrap; align-items:center; gap:.25rem; padding:.45rem .6rem 0; }
+.v01-markets [role="tab"] { border:1px solid #1f3a2b; border-bottom:2px solid transparent; border-radius:.4rem .4rem 0 0; }
+.v01-markets [role="tab"][aria-selected="true"] { color:#e9fff2; border-bottom-color:#a0ffb7; background:#0d2118; }
+.v01-markets small { color:#8fae9b; font-size:.72rem; }
+.v01-markets [role="alert"] { font-size:.85rem; margin-left:.5rem; }
+.v01-card .v01-flip { justify-self:center; min-height:2rem; width:2.4rem; padding:0; font-size:1.1rem; border-radius:50%; }
 .v01-workspace .v01-row-wide { grid-template-columns:1fr; }
 /* A finished step shrinks to its heading, status and re-run button so the swap card rises. */
 .v01-workspace .v01-done > :not(h2, .v01-actions) { display:none; }
@@ -49,6 +61,8 @@ main.v01-main > :not(.v01-intro, .v01-chart, .v01-workspace) { grid-column:1; }
 .v01-workspace .v01-done h2 { margin:0; font-size:1rem; }
 .v01-workspace .v01-done .v01-actions { flex-direction:row-reverse; }
 .v01-workspace .v01-done .v01-actions button { min-height:2.1rem; padding:.3rem .7rem; font-size:.85rem; }
+.v01-workspace .v01-done p[role="status"] { display:none; }
+.v01-workspace .v01-done .v01-address { font-size:.8rem; max-width:9rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .v01-card { min-width:0; border:1px solid var(--line, #476052); border-radius:1rem; padding:1.1rem 1.25rem; background:#0d2118; }
 .v01-card h2 { display:flex; align-items:center; gap:.6rem; margin:0 0 .25rem; font-size:1.1rem; }
 .v01-num { display:inline-grid; place-items:center; flex:0 0 1.7rem; height:1.7rem; border-radius:50%; border:1px solid #799c88; font-size:.9rem; font-weight:700; }

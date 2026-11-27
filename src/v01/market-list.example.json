@@ -1,0 +1,41 @@
+{
+  "schema": "realdex.market-list.v1",
+  "markets": [
+    {
+      "id": "base-univ2-weth-usdc",
+      "label": "WETH/USDC · Uniswap V2 · Base",
+      "kind": "uniswap-v2",
+      "chainId": 8453,
+      "blockSeconds": 2,
+      "rpcs": ["https://base-rpc.publicnode.com", "https://base.drpc.org"],
+      "factory": "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6",
+      "pair": "0x88A43bbDF9D098eEC7bCEda4e2494615dfD9bB9C",
+      "base": { "symbol": "WETH", "address": "0x4200000000000000000000000000000000000006", "decimals": 18 },
+      "quote": { "symbol": "USDC", "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "decimals": 6 }
+    },
+    {
+      "id": "base-univ2-cbbtc-weth",
+      "label": "cbBTC/WETH · Uniswap V2 · Base",
+      "kind": "uniswap-v2",
+      "chainId": 8453,
+      "blockSeconds": 2,
+      "rpcs": ["https://base-rpc.publicnode.com", "https://base.drpc.org"],
+      "factory": "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6",
+      "pair": "0x4fe4A5f570B046E3704ACD72fEf6C508a310D3Aa",
+      "base": { "symbol": "cbBTC", "address": "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", "decimals": 8 },
+      "quote": { "symbol": "WETH", "address": "0x4200000000000000000000000000000000000006", "decimals": 18 }
+    },
+    {
+      "id": "base-univ2-cbbtc-usdc",
+      "label": "cbBTC/USDC · Uniswap V2 · Base",
+      "kind": "uniswap-v2",
+      "chainId": 8453,
+      "blockSeconds": 2,
+      "rpcs": ["https://base-rpc.publicnode.com", "https://base.drpc.org"],
+      "factory": "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6",
+      "pair": "0xE5947C01fb3A4b6703F9416C29fF736285BFD403",
+      "base": { "symbol": "cbBTC", "address": "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", "decimals": 8 },
+      "quote": { "symbol": "USDC", "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "decimals": 6 }
+    }
+  ]
+}

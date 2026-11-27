@@ -50,6 +50,23 @@ AGPL-3.0).
 Which families can sign and send, and which are read-only or testnet-only, is
 recorded per adapter in `docs/` and in `wallet/non-evm/capabilities-*.json`.
 
+## Market view (read-only)
+
+The swap screen shows a price chart beside the order panel. For the v0.1 test
+pool it reads the pool's own Swap events and reserves from the two RPC hosts
+in the verification step. Only logs both hosts return identically are used,
+and any difference is refused.
+
+Other markets come from a market list you load yourself (the + button). The
+project ships no list. `src/v01/market-list.example.json` is an example: three
+Uniswap V2 pairs on Base, loaded only when you press 例. Each entry names a
+factory, a pair, both tokens with their decimals, and two independent public
+RPC hosts. A pair is shown only if every host agrees that the factory maps the
+two tokens to exactly that pair, and that the decimals match. These markets are
+display-only: RealDEX does not build, sign or send transactions for them.
+Free public hosts often limit eth_getLogs. When no two hosts return agreed
+history, the view shows the agreed current price only.
+
 ## Networks and contracts
 
 The project ships no contract address and runs no frontend, relay or default

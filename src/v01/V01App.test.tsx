@@ -434,6 +434,8 @@ it("default build does not activate a retired profile from storage or a discover
   }
   expect(button("選択したウォレットに接続").disabled).toBe(true);
   expect(button("見積りを取得").disabled).toBe(true);
+  // The RPC fields carry editable public defaults; an emptied pair must still reach no reader.
+  await input(0, ""); await input(1, "");
   await click("配置記録とトークンを照合");
   await click("選択したウォレットに接続");
   expect(wallet.request).not.toHaveBeenCalled();
