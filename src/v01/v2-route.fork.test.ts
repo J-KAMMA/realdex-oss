@@ -1,9 +1,62 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { Interface } from "ethers";
+import { AbiCoder, Interface } from "ethers";
 import example from "./market-list.example.json";
-import { parseMarketList } from "./uniswap-v2-market";
-import { buildV2SwapPlan, revalidateV2SwapPlan, type V2Readers } from "./v2-route";
+import { parseMarketList, type V2MarketSpec } from "./uniswap-v2-market";
+import { bestV2Route, buildV2RoutePlan, buildV2SwapPlan, readV2PairState, revalidateV2RoutePlan, revalidateV2SwapPlan, type V2Readers } from "./v2-route";
+
+// Creation code of contracts/test/MockERC20.sol (solc 0.8.26, optimizer 200 runs). It is only
+// ever deployed on the throwaway fork, to give the two-hop test a third token.
+const MOCK_ERC20_CREATION = [
+  "60a060405234801561000f575f80fd5b5060405161094f38038061094f83398101604081905261002e916100f2565b5f6100",
+  "3984826101f3565b50600161004683826101f3565b5060ff16608052506102ad9050565b634e487b7160e01b5f5260416004",
+  "5260245ffd5b5f82601f830112610078575f80fd5b81516001600160401b0381111561009157610091610055565b60405160",
+  "1f8201601f19908116603f011681016001600160401b03811182821017156100bf576100bf610055565b6040528181528382",
+  "016020018510156100d6575f80fd5b8160208501602083015e5f918101602001919091529392505050565b5f805f60608486",
+  "031215610104575f80fd5b83516001600160401b03811115610119575f80fd5b61012586828701610069565b602086015190",
+  "945090506001600160401b03811115610142575f80fd5b61014e86828701610069565b925050604084015160ff8116811461",
+  "0164575f80fd5b809150509250925092565b600181811c9082168061018357607f821691505b6020821081036101a157634e",
+  "487b7160e01b5f52602260045260245ffd5b50919050565b601f8211156101ee57805f5260205f20601f840160051c810160",
+  "208510156101cc5750805b601f840160051c820191505b818110156101eb575f81556001016101d8565b50505b505050565b",
+  "81516001600160401b0381111561020c5761020c610055565b6102208161021a845461016f565b846101a7565b6020601f82",
+  "1160018114610252575f831561023b5750848201515b5f19600385901b1c1916600184901b1784556101eb565b5f84815260",
+  "208120601f198516915b828110156102815787850151825560209485019460019092019101610261565b508482101561029e",
+  "57868401515f19600387901b60f8161c191681555b50505050600190811b01905550565b60805161068a6102c55f395f6101",
+  "0f015261068a5ff3fe608060405234801561000f575f80fd5b506004361061009b575f3560e01c806340c10f191161006357",
+  "806340c10f191461014357806370a082311461015857806395d89b4114610177578063a9059cbb1461017f578063dd62ed3e",
+  "14610192575f80fd5b806306fdde031461009f578063095ea7b3146100bd57806318160ddd146100e057806323b872dd1461",
+  "00f7578063313ce5671461010a575b5f80fd5b6100a76101bc565b6040516100b491906104df565b60405180910390f35b61",
+  "00d06100cb36600461052f565b610247565b60405190151581526020016100b4565b6100e960025481565b60405190815260",
+  "20016100b4565b6100d0610105366004610557565b6102b3565b6101317f0000000000000000000000000000000000000000",
+  "00000000000000000000000081565b60405160ff90911681526020016100b4565b61015661015136600461052f565b6103be",
+  "565b005b6100e9610166366004610591565b60036020525f908152604090205481565b6100a7610444565b6100d061018d36",
+  "600461052f565b610451565b6100e96101a03660046105b1565b600460209081525f92835260408084209091529082529020",
+  "5481565b5f80546101c8906105e2565b80601f01602080910402602001604051908101604052809291908181526020018280",
+  "546101f4906105e2565b801561023f5780601f106102165761010080835404028352916020019161023f565b820191905f52",
+  "60205f20905b81548152906001019060200180831161022257829003601f168201915b505050505081565b335f8181526004",
+  "602090815260408083206001600160a01b038716808552925280832085905551919290917f8c5be1e5ebec7d5bd14f71427d",
+  "1e84f3dd0314c0f7b2291e5b200ac8c7c3b925906102a19086815260200190565b60405180910390a35060015b9291505056",
+  "5b6001600160a01b0383165f9081526004602090815260408083203384529091528120545f19811461030c576102e8838261",
+  "062e565b6001600160a01b0386165f9081526004602090815260408083203384529091529020555b6001600160a01b038516",
+  "5f908152600360205260408120805485929061033390849061062e565b90915550506001600160a01b0384165f9081526003",
+  "60205260408120805485929061035f908490610641565b92505081905550836001600160a01b0316856001600160a01b0316",
+  "7fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef856040516103ab91815260200190565b60",
+  "405180910390a3506001949350505050565b8060025f8282546103cf9190610641565b90915550506001600160a01b038216",
+  "5f90815260036020526040812080548392906103fb908490610641565b90915550506040518181526001600160a01b038316",
+  "905f907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a35050",
+  "565b600180546101c8906105e2565b335f9081526003602052604081208054839190839061047190849061062e565b909155",
+  "50506001600160a01b0383165f908152600360205260408120805484929061049d908490610641565b909155505060405182",
+  "81526001600160a01b0384169033907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060",
+  "20016102a1565b602081525f82518060208401528060208501604085015e5f604082850101526040601f19601f8301168401",
+  "0191505092915050565b80356001600160a01b038116811461052a575f80fd5b919050565b5f806040838503121561054057",
+  "5f80fd5b61054983610514565b946020939093013593505050565b5f805f60608486031215610569575f80fd5b6105728461",
+  "0514565b925061058060208501610514565b929592945050506040919091013590565b5f602082840312156105a1575f80fd",
+  "5b6105aa82610514565b9392505050565b5f80604083850312156105c2575f80fd5b6105cb83610514565b91506105d96020",
+  "8401610514565b90509250929050565b600181811c908216806105f657607f821691505b60208210810361061457634e487b",
+  "7160e01b5f52602260045260245ffd5b50919050565b634e487b7160e01b5f52601160045260245ffd5b8181038181111561",
+  "02ad576102ad61061a565b808201808211156102ad576102ad61061a56fea26469706673582212200cfb721cbdc6eed73c99",
+  "223b96389878016b55fc53297114cdbfe878e8e211f964736f6c634300081a0033",
+].join("");
 
 // End-to-end swap through the real Uniswap V2 Router02 on a local anvil fork of Base
 // Sepolia. Nothing reaches a public network: the fork only reads state from it. No key
@@ -89,5 +142,53 @@ describe("Uniswap V2 swap on a Base Sepolia fork", () => {
     // Even if a client ignored the check, the signed minimum makes the router revert.
     const reverted = await send(from, plan.swap.to, plan.swap.data).catch(() => ({ status: "reverted" }));
     expect(reverted.status).not.toBe("0x1");
+  }, 120_000);
+
+  it("swaps TKN -> WETH -> USDC through two real pairs of one factory and receives exactly the quoted amount", async () => {
+    const [from] = await call("eth_accounts") as string[];
+    const weth = market.base.address, usdc = market.quote.address, router = market.router!;
+    const FACTORY = new Interface(["function createPair(address,address) returns (address)", "function getPair(address,address) view returns (address)"]);
+    const ROUTER02 = new Interface(["function addLiquidity(address,address,uint256,uint256,uint256,uint256,address,uint256) returns (uint256,uint256,uint256)"]);
+    const MOCK = new Interface(["function mint(address,uint256)", "function approve(address,uint256)"]);
+    const ctor = new AbiCoder().encode(["string", "string", "uint8"], ["Fork Token", "FTK", 18]);
+    const hash = await call("eth_sendTransaction", [{ from, data: MOCK_ERC20_CREATION + ctor.slice(2) }]);
+    await new Promise(r => setTimeout(r, 300));
+    const deployed = await call("eth_getTransactionReceipt", [hash]) as { status: string; contractAddress: string };
+    expect(deployed.status).toBe("0x1");
+    const tkn = deployed.contractAddress.toLowerCase();
+
+    // Give the new token a pair with WETH under the very factory and router the list names.
+    expect((await send(from, market.factory, FACTORY.encodeFunctionData("createPair", [tkn, weth]))).status).toBe("0x1");
+    const pair = "0x" + (await call("eth_call", [{ to: market.factory, data: FACTORY.encodeFunctionData("getPair", [tkn, weth]) }, "latest"])).slice(-40);
+    expect(pair).not.toBe("0x" + "0".repeat(40));
+    expect((await send(from, tkn, MOCK.encodeFunctionData("mint", [from, 2_000n * 10n ** 18n]))).status).toBe("0x1");
+    expect((await send(from, weth, ERC20.encodeFunctionData("deposit"), 10n ** 17n)).status).toBe("0x1");
+    for (const t of [tkn, weth]) expect((await send(from, t, ERC20.encodeFunctionData("approve", [router, 2n ** 255n]))).status).toBe("0x1");
+    const deadline = (await nowOnChain()) + 600;
+    expect((await send(from, router, ROUTER02.encodeFunctionData("addLiquidity", [tkn, weth, 1_000n * 10n ** 18n, 5n * 10n ** 16n, 0n, 0n, from, deadline]))).status).toBe("0x1");
+    await send(from, weth, ERC20.encodeFunctionData("approve", [router, 0n])); // leave nothing standing but the swap's own approval
+
+    const tknWeth: V2MarketSpec = { ...market, id: "fork-tkn-weth", label: "TKN/WETH fork", pair, base: { symbol: "FTK", address: tkn, decimals: 18 }, quote: market.base };
+    const amountIn = 100n * 10n ** 18n;
+    const routes = await bestV2Route([tknWeth, market], tkn, usdc, amountIn, async m => readV2PairState(m, readers), 84532);
+    expect(routes.map(r => r.legs)).toEqual([["fork-tkn-weth", market.id]]);
+    expect(routes[0].path).toEqual([tkn, weth.toLowerCase(), usdc.toLowerCase()]);
+
+    const plan = await buildV2RoutePlan({ legs: [tknWeth, market], tokenIn: tkn, amountIn, slippageBps: 50, recipient: from, nowSeconds: await nowOnChain(), readers });
+    expect(plan.expectedOut).toBe(routes[0].amountOut);
+    expect(plan.route.path).toEqual(routes[0].path);
+    const usdcBefore = await view(usdc, ERC20.encodeFunctionData("balanceOf", [from]));
+    const tknBefore = await view(tkn, ERC20.encodeFunctionData("balanceOf", [from]));
+
+    expect((await send(from, plan.approval.token, ERC20.encodeFunctionData("approve", [plan.approval.spender, plan.approval.amount]))).status).toBe("0x1");
+    await revalidateV2RoutePlan(plan, readers);
+    expect((await send(from, plan.swap.to, plan.swap.data)).status).toBe("0x1");
+
+    const received = await view(usdc, ERC20.encodeFunctionData("balanceOf", [from])) - usdcBefore;
+    expect(received).toBe(plan.expectedOut);           // nothing else traded in between: exact
+    expect(received >= plan.amountOutMin).toBe(true);
+    expect(received > 0n).toBe(true);
+    expect(tknBefore - await view(tkn, ERC20.encodeFunctionData("balanceOf", [from]))).toBe(amountIn);
+    expect(await view(tkn, ERC20.encodeFunctionData("allowance", [from, plan.approval.spender]))).toBe(0n);
   }, 120_000);
 });

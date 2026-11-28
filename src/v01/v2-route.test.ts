@@ -2,7 +2,7 @@ import { Interface } from "ethers";
 import { describe, expect, it } from "vitest";
 import example from "./market-list.example.json";
 import { parseMarketList, type V2MarketSpec } from "./uniswap-v2-market";
-import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, bestV2Quote, buildV2SwapPlan, liveV2Readers, revalidateV2SwapPlan, v2AmountOut, type V2Readers } from "./v2-route";
+import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, bestV2Quote, bestV2Route, buildV2RoutePlan, buildV2SwapPlan, liveV2Readers, revalidateV2RoutePlan, revalidateV2SwapPlan, v2AmountOut, type V2Readers, type V2Reserves } from "./v2-route";
 
 const markets = parseMarketList(example);
 const univ2 = markets[0], sushi = markets[1], sepolia = markets[4];
@@ -214,5 +214,171 @@ describe("revalidateV2SwapPlan", () => {
     await expect(revalidateV2SwapPlan({ ...p, approval: { ...p.approval, amount: p.approval.amount + 1n } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2SwapPlan({ ...p, swap: { ...p.swap, to: "0x" + "3".repeat(40) } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2SwapPlan({ ...p, chainId: 8453 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
+  });
+});
+
+// ---- two-hop routes ----
+const TKN = "0x" + "77".repeat(20);
+const tok = (symbol: string, address: string, decimals: number) => ({ symbol, address, decimals });
+const mk = (id: string, base: V2MarketSpec["base"], quote: V2MarketSpec["quote"], pair: string, over: Partial<V2MarketSpec> = {}): V2MarketSpec => ({ ...sepolia, id, pair, base, quote, ...over });
+const tknWeth = mk("t-tkn-weth", tok("TKN", TKN, 18), sepolia.base, "0x" + "a1".repeat(20));
+const tknUsdc = mk("t-tkn-usdc", tok("TKN", TKN, 18), sepolia.quote, "0x" + "a2".repeat(20));
+const OTHER = { factory: "0x" + "c1".repeat(20), router: "0x" + "c2".repeat(20) };
+const wethUsdcOther = mk("t-weth-usdc-other", sepolia.base, sepolia.quote, "0x" + "a3".repeat(20), OTHER);
+const tknWethOther = mk("t-tkn-weth-other", tok("TKN", TKN, 18), sepolia.base, "0x" + "a4".repeat(20), OTHER);
+const tknWethMain = { ...tknWeth, id: "t-tkn-weth-main", chainId: 1 };
+const wethUsdcMain = { ...sepolia, id: "t-weth-usdc-main", chainId: 1 };
+const E18 = 10n ** 18n, E6 = 10n ** 6n;
+const deepRes: Record<string, V2Reserves> = {
+  [tknWeth.id]: { reserveBase: 1000n * E18, reserveQuote: 10n * E18 },
+  [sepolia.id]: { reserveBase: 20n * E18, reserveQuote: 60_000n * E6 },
+  [tknUsdc.id]: { reserveBase: 1000n * E18, reserveQuote: 20_000n * E6 },
+  [wethUsdcOther.id]: { reserveBase: 5n * E18, reserveQuote: 20_000n * E6 },
+  [tknWethOther.id]: { reserveBase: 500n * E18, reserveQuote: 5n * E18 },
+  [tknWethMain.id]: { reserveBase: 1000n * E18, reserveQuote: 10n * E18 },
+  [wethUsdcMain.id]: { reserveBase: 20n * E18, reserveQuote: 60_000n * E6 },
+};
+const readRes = (res: Record<string, V2Reserves>) => async (m: V2MarketSpec) => res[m.id] ?? { reserveBase: 0n, reserveQuote: 0n };
+const universe = [tknWeth, sepolia, tknUsdc, wethUsdcOther, tknWethOther, tknWethMain, wethUsdcMain];
+
+describe("bestV2Route", () => {
+  it("enumerates direct and two-hop paths, never across factories, routers or chains", async () => {
+    const out = await bestV2Route(universe, TKN, USDC, E18, readRes(deepRes));
+    expect(out.map(r => r.id).sort()).toEqual([tknUsdc.id, `${tknWeth.id}+${sepolia.id}`, `${tknWethOther.id}+${wethUsdcOther.id}`, `${tknWethMain.id}+${wethUsdcMain.id}`].sort());
+    // Within one chain every leg shares chain, factory and router.
+    for (const r of out) { const ms = r.legs.map(id => universe.find(m => m.id === id)!); expect(new Set(ms.map(m => m.chainId)).size).toBe(1); expect(new Set(ms.map(m => m.factory)).size).toBe(1); expect(new Set(ms.map(m => m.router)).size).toBe(1); }
+    const only = await bestV2Route(universe, TKN, USDC, E18, readRes(deepRes), 84532);
+    expect(only.every(r => r.chainId === 84532)).toBe(true);
+    expect(only.map(r => r.id)).not.toContain(`${tknWeth.id}+${wethUsdcOther.id}`);
+    expect(out.filter(r => r.best).map(r => r.chainId).sort()).toEqual([1, 84532]);
+  });
+
+  it("computes a two-hop output exactly as two sequential single hops", async () => {
+    const [r] = await bestV2Route([tknWeth, sepolia], TKN, USDC, E18, readRes(deepRes));
+    const mid = v2AmountOut(E18, 1000n * E18, 10n * E18, 30), end = v2AmountOut(mid, 20n * E18, 60_000n * E6, 30);
+    expect(r.hops).toBe(2);
+    expect(r.path).toEqual([TKN, WETH.toLowerCase(), USDC.toLowerCase()]);
+    expect(r.legs).toEqual([tknWeth.id, sepolia.id]);
+    expect(r.amountOut).toBe(end);
+    expect(r.legQuotes.map(l => [l.amountIn, l.amountOut])).toEqual([[E18, mid], [mid, end]]);
+    const i1 = (E18 * 10_000n) / (1001n * E18), i2 = (mid * 10_000n) / (20n * E18 + mid);
+    expect(r.priceImpactBps).toBe(Number(10_000n - ((10_000n - i1) * (10_000n - i2)) / 10_000n));
+    // The same input through a lone single-hop quote agrees on the second leg.
+    const single = await bestV2Quote([sepolia], WETH, USDC, mid, readRes(deepRes));
+    expect(single[0].amountOut).toBe(end);
+  });
+
+  it("orders best-first, with a two-hop route beating a thin direct pool and the reverse", async () => {
+    const thin = await bestV2Route([tknWeth, sepolia, tknUsdc], TKN, USDC, E18, readRes(deepRes));
+    expect(thin.map(r => r.hops)).toEqual([2, 1]);
+    expect(thin.map(r => r.best)).toEqual([true, false]);
+    expect(thin[0].amountOut).toBeGreaterThan(thin[1].amountOut);
+    const deep = await bestV2Route([tknWeth, sepolia, tknUsdc], TKN, USDC, E18, readRes({ ...deepRes, [tknUsdc.id]: { reserveBase: 1000n * E18, reserveQuote: 600_000n * E6 } }));
+    expect(deep.map(r => r.hops)).toEqual([1, 2]);
+    expect(deep[0].id).toBe(tknUsdc.id);
+    expect(deep[0].best).toBe(true);
+    // The reverse direction walks the same legs backwards.
+    const back = await bestV2Route([tknWeth, sepolia], USDC, TKN, 1000n * E6, readRes(deepRes));
+    expect(back[0].legs).toEqual([sepolia.id, tknWeth.id]);
+  });
+
+  it("drops routes through empty pools and refuses bad input", async () => {
+    const out = await bestV2Route([tknWeth, sepolia, tknUsdc], TKN, USDC, E18, readRes({ ...deepRes, [sepolia.id]: { reserveBase: 0n, reserveQuote: 0n } }));
+    expect(out.map(r => r.id)).toEqual([tknUsdc.id]);
+    await expect(bestV2Route(universe, TKN, USDC, 0n, readRes(deepRes))).rejects.toThrow("V2_AMOUNT_INVALID");
+    await expect(bestV2Route(universe, TKN, TKN, 1n, readRes(deepRes))).rejects.toThrow("V2_TOKEN_MISMATCH");
+    expect(await bestV2Route(universe, TKN, "0x" + "5".repeat(40), 1n, readRes(deepRes))).toEqual([]);
+  });
+});
+
+// A fake Base Sepolia chain holding several pairs, all under the sepolia factory and router.
+type Pool = { market: V2MarketSpec; rBase: bigint; rQuote: bigint; swapped?: boolean; listed?: string; token0?: string };
+function multi(pools: Pool[], routerFactory = sepolia.factory) {
+  const readers: V2Readers = {
+    chainId: async () => 84532,
+    head: async () => 1000,
+    call: async (_rpcs, to, data) => {
+      const t = to.toLowerCase();
+      if (t === sepolia.router!.toLowerCase() && data === "0xc45a0155") return "0x" + pad(routerFactory);
+      if (t === sepolia.factory.toLowerCase() && data.startsWith("0xe6a43905")) {
+        const a = "0x" + data.slice(10, 74).slice(24), b = "0x" + data.slice(74, 138).slice(24);
+        const p = pools.find(x => [x.market.base.address, x.market.quote.address].sort().join() === [a, b].sort().join());
+        return "0x" + pad(p ? p.listed ?? p.market.pair : "0x" + "0".repeat(40));
+      }
+      const p = pools.find(x => x.market.pair.toLowerCase() === t);
+      if (!p) throw new Error("unexpected call " + to + data);
+      const [t0, t1] = p.swapped ? [p.market.quote.address, p.market.base.address] : [p.market.base.address, p.market.quote.address];
+      if (data === "0x0dfe1681") return "0x" + pad(p.token0 ?? t0);
+      if (data === "0xd21220a7") return "0x" + pad(t1);
+      if (data === "0x0902f1ac") return "0x" + (p.swapped ? pad(p.rQuote) + pad(p.rBase) : pad(p.rBase) + pad(p.rQuote)) + pad(0n);
+      throw new Error("unexpected call " + to + data);
+    },
+  };
+  return readers;
+}
+const pools = (): Pool[] => [
+  { market: tknWeth, rBase: 1000n * E18, rQuote: 10n * E18, swapped: true },
+  { market: sepolia, rBase: 20n * E18, rQuote: 60_000n * E6 },
+];
+const routePlan = (readers: V2Readers, over: Record<string, unknown> = {}) => buildV2RoutePlan({ legs: [tknWeth, sepolia], tokenIn: TKN, amountIn: E18, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers, ...over } as Parameters<typeof buildV2RoutePlan>[0]);
+
+describe("buildV2RoutePlan", () => {
+  it("builds a three-token Router02 plan whose calldata round-trips field by field", async () => {
+    const p = await routePlan(multi(pools()));
+    const mid = v2AmountOut(E18, 1000n * E18, 10n * E18, 30), end = v2AmountOut(mid, 20n * E18, 60_000n * E6, 30);
+    expect(p.expectedOut).toBe(end);
+    expect(p.amountOutMin).toBe((end * 9950n) / 10_000n);
+    expect(p.deadline).toBe(NOW + 300);
+    expect(p.approval).toEqual({ token: TKN, spender: sepolia.router!.toLowerCase(), amount: E18 });
+    expect(p.swap).toMatchObject({ to: sepolia.router!.toLowerCase(), value: 0n });
+    expect(p.route.legs.map(l => l.marketId)).toEqual([tknWeth.id, sepolia.id]);
+    const iface = new Interface(["function swapExactTokensForTokens(uint256,uint256,address[],address,uint256)"]);
+    const d = iface.decodeFunctionData("swapExactTokensForTokens", p.swap.data);
+    expect([d[0], d[1], d[2].map((a: string) => a.toLowerCase()), d[3].toLowerCase(), d[4]]).toEqual([E18, p.amountOutMin, [TKN, WETH.toLowerCase(), USDC.toLowerCase()], RECIPIENT, BigInt(NOW + 300)]);
+    expect(p.quoteFingerprint).toMatch(/^0x[0-9a-f]{64}$/);
+  });
+
+  it("keeps the mainnet lock and rejects legs that cannot share one router", async () => {
+    await expect(buildV2RoutePlan({ legs: [tknWethMain, wethUsdcMain], tokenIn: TKN, amountIn: 1n, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers: multi(pools()) })).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
+    await expect(routePlan(multi(pools()), { legs: [tknWeth, wethUsdcOther] })).rejects.toThrow("V2_ROUTE_INVALID");
+    await expect(routePlan(multi(pools()), { legs: [tknWeth, tknUsdc] })).rejects.toThrow("V2_TOKEN_MISMATCH");
+    await expect(routePlan(multi(pools()), { legs: [tknWeth, sepolia, tknUsdc] })).rejects.toThrow("V2_ROUTE_INVALID");
+    await expect(routePlan(multi(pools()), { slippageBps: 501 })).rejects.toThrow("V2_SLIPPAGE_INVALID");
+    await expect(routePlan(multi(pools()), { tokenIn: USDC })).rejects.toThrow("V2_TOKEN_MISMATCH");
+  });
+
+  it("fails closed when the second leg (or the first, or the router) does not match the list", async () => {
+    const bad = "0x" + "9".repeat(40);
+    const mutate = (index: number, over: Partial<Pool>) => multi(pools().map((p, i) => (i === index ? { ...p, ...over } : p)));
+    await expect(routePlan(mutate(1, { listed: bad }))).rejects.toThrow("V2_IDENTITY_MISMATCH");
+    await expect(routePlan(mutate(1, { token0: bad }))).rejects.toThrow("V2_IDENTITY_MISMATCH");
+    await expect(routePlan(mutate(0, { listed: bad }))).rejects.toThrow("V2_IDENTITY_MISMATCH");
+    await expect(routePlan(multi(pools(), bad))).rejects.toThrow("V2_IDENTITY_MISMATCH");
+  });
+});
+
+describe("revalidateV2RoutePlan", () => {
+  it("accepts an unchanged route and aborts when a leg's price falls below the minimum", async () => {
+    const live = pools();
+    const p = await routePlan(multi(live));
+    await expect(revalidateV2RoutePlan(p, multi(live))).resolves.toMatchObject({ expectedOut: p.expectedOut });
+    const moved = pools(); moved[1].rQuote = (moved[1].rQuote * 98n) / 100n;
+    await expect(revalidateV2RoutePlan(p, multi(moved))).rejects.toThrow("V2_QUOTE_BELOW_MINIMUM");
+    const first = pools(); first[0].rBase = (first[0].rBase * 103n) / 100n; // the first leg moves too
+    await expect(revalidateV2RoutePlan(p, multi(first))).rejects.toThrow("V2_QUOTE_BELOW_MINIMUM");
+    const small = pools(); small[1].rQuote = (small[1].rQuote * 9_990n) / 10_000n;
+    await expect(revalidateV2RoutePlan(p, multi(small))).resolves.toBeTruthy();
+  });
+
+  it("re-proves each leg's identity and refuses tampered or mainnet plans", async () => {
+    const p = await routePlan(multi(pools()));
+    const bad = "0x" + "8".repeat(40);
+    await expect(revalidateV2RoutePlan(p, multi(pools().map((x, i) => (i === 1 ? { ...x, listed: bad } : x))))).rejects.toThrow("V2_IDENTITY_MISMATCH");
+    await expect(revalidateV2RoutePlan(p, multi(pools(), bad))).rejects.toThrow("V2_IDENTITY_MISMATCH");
+    const readers = multi(pools());
+    await expect(revalidateV2RoutePlan({ ...p, route: { ...p.route, path: [TKN, USDC.toLowerCase()] } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
+    await expect(revalidateV2RoutePlan({ ...p, route: { ...p.route, path: [TKN, bad, USDC.toLowerCase()] } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
+    await expect(revalidateV2RoutePlan({ ...p, amountOutMin: 1n }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
+    await expect(revalidateV2RoutePlan({ ...p, chainId: 8453 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
   });
 });

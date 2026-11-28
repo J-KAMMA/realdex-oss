@@ -194,3 +194,165 @@ export async function revalidateV2SwapPlan(plan: V2SwapPlan, readers: V2Readers)
   if (expectedOut < plan.amountOutMin) throw new Error("V2_QUOTE_BELOW_MINIMUM");
   return { expectedOut, block };
 }
+
+// ---- Routes: direct pairs and two-hop paths through one intermediate token ----
+// A two-hop route A -> X -> B is allowed only when both legs are list entries on the same chain
+// with the same factory and the same router: Router02 can only route inside its own factory.
+
+export type V2RouteLegQuote = { marketId: string; pair: string; tokenIn: string; tokenOut: string; feeBps: number; amountIn: bigint; amountOut: bigint; priceImpactBps: number };
+export type V2RouteQuote = {
+  id: string; chainId: number; factory: string; router: string | null;
+  /** Token addresses in swap order, length 2 (direct) or 3 (two-hop). */
+  path: string[];
+  /** Market ids in swap order. */
+  legs: string[];
+  legQuotes: V2RouteLegQuote[]; tokenIn: string; tokenOut: string; amountIn: bigint; amountOut: bigint;
+  /** Combined impact of the trade size across the legs, fee excluded. */
+  priceImpactBps: number; hops: 1 | 2; best: boolean;
+};
+
+const otherToken = (m: V2MarketSpec, token: string) => { const b = m.base.address.toLowerCase(), q = m.quote.address.toLowerCase(); return token === b ? q : token === q ? b : null; };
+
+function quoteLegs(legs: { market: V2MarketSpec; tokenIn: string; reserves: V2Reserves }[], amountIn: bigint): V2RouteQuote | null {
+  let amount = amountIn, keep = 10_000n;
+  const legQuotes: V2RouteLegQuote[] = [];
+  for (const { market: m, tokenIn: t, reserves } of legs) {
+    const o = orient(m, t);
+    const [rIn, rOut] = o.baseIsIn ? [reserves.reserveBase, reserves.reserveQuote] : [reserves.reserveQuote, reserves.reserveBase];
+    if (rIn <= 0n || rOut <= 0n || amount <= 0n) return null;
+    const out = v2AmountOut(amount, rIn, rOut, m.feeBps);
+    if (out <= 0n) return null;
+    const impact = (amount * 10_000n) / (rIn + amount);
+    keep = (keep * (10_000n - impact)) / 10_000n;
+    legQuotes.push({ marketId: m.id, pair: m.pair.toLowerCase(), tokenIn: o.tokenIn, tokenOut: o.tokenOut, feeBps: m.feeBps, amountIn: amount, amountOut: out, priceImpactBps: Number(impact) });
+    amount = out;
+  }
+  const first = legs[0].market;
+  return {
+    id: legQuotes.map(l => l.marketId).join("+"), chainId: first.chainId, factory: first.factory.toLowerCase(), router: first.router ? first.router.toLowerCase() : null,
+    path: [legQuotes[0].tokenIn, ...legQuotes.map(l => l.tokenOut)], legs: legQuotes.map(l => l.marketId), legQuotes,
+    tokenIn: legQuotes[0].tokenIn, tokenOut: legQuotes[legQuotes.length - 1].tokenOut, amountIn, amountOut: amount,
+    priceImpactBps: Number(10_000n - keep), hops: legs.length === 1 ? 1 : 2, best: false,
+  };
+}
+
+/**
+ * Quotes every direct venue and every two-hop path through one intermediate token, best-first
+ * within each chain (`best` marks each chain's winner). Legs of a two-hop path must share chain,
+ * factory and router. Routes are never compared across chains. Empty pools drop the routes using them.
+ */
+export async function bestV2Route(markets: readonly V2MarketSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readReserves: (market: V2MarketSpec) => Promise<V2Reserves>, chainId?: number): Promise<V2RouteQuote[]> {
+  if (typeof amountIn !== "bigint" || amountIn <= 0n) throw new Error("V2_AMOUNT_INVALID");
+  const a = normalize(tokenIn), b = normalize(tokenOut);
+  if (a === b) throw new Error("V2_TOKEN_MISMATCH");
+  const scoped = markets.filter(m => chainId === undefined || m.chainId === chainId);
+  const candidates: { market: V2MarketSpec; tokenIn: string }[][] = [];
+  for (const m of scoped) {
+    const x = otherToken(m, a);
+    if (x === null) continue;
+    if (x === b) { candidates.push([{ market: m, tokenIn: a }]); continue; }
+    if (!m.router) continue;
+    for (const n of scoped) {
+      if (n === m || n.chainId !== m.chainId || !n.router || n.router.toLowerCase() !== m.router.toLowerCase() || n.factory.toLowerCase() !== m.factory.toLowerCase()) continue;
+      if (otherToken(n, x) === b) candidates.push([{ market: m, tokenIn: a }, { market: n, tokenIn: x }]);
+    }
+  }
+  const reads = new Map<V2MarketSpec, Promise<V2Reserves>>();
+  const read = (m: V2MarketSpec) => { let p = reads.get(m); if (!p) { p = readReserves(m); reads.set(m, p); } return p; };
+  const routes = (await Promise.all(candidates.map(async legs => quoteLegs(await Promise.all(legs.map(async l => ({ ...l, reserves: await read(l.market) }))), amountIn)))).filter((q): q is V2RouteQuote => q !== null);
+  routes.sort((x, y) => x.chainId - y.chainId || (x.amountOut === y.amountOut ? 0 : x.amountOut > y.amountOut ? -1 : 1) || x.hops - y.hops || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  const seen = new Set<number>();
+  for (const q of routes) if (!seen.has(q.chainId)) { seen.add(q.chainId); q.best = true; }
+  return routes;
+}
+
+export type V2RoutePlanLeg = { marketId: string; rpcs: string[]; pair: string; tokenIn: string; tokenOut: string; feeBps: number };
+export type V2RoutePlan = {
+  chainId: number;
+  approval: { token: string; spender: string; amount: bigint };
+  swap: { to: string; data: string; value: 0n };
+  amountOutMin: bigint;
+  expectedOut: bigint;
+  deadline: number;
+  quoteFingerprint: string;
+  route: { legs: V2RoutePlanLeg[]; factory: string; router: string; path: string[]; tokenIn: string; tokenOut: string; amountIn: bigint; recipient: string; slippageBps: number; block: number };
+};
+
+/** Decodes the calldata and requires every field, including the whole path, to equal the plan. */
+function assertRouteCalldata(plan: V2RoutePlan): void {
+  const r = plan.route;
+  if (r.legs.length < 1 || r.legs.length > 2 || r.path.length !== r.legs.length + 1) throw new Error("V2_CALLDATA_MISMATCH");
+  r.legs.forEach((leg, i) => { if (!same(leg.tokenIn, r.path[i]) || !same(leg.tokenOut, r.path[i + 1])) throw new Error("V2_CALLDATA_MISMATCH"); });
+  if (new Set(r.path.map(t => t.toLowerCase())).size !== r.path.length) throw new Error("V2_CALLDATA_MISMATCH");
+  const parsed = ROUTER.parseTransaction({ data: plan.swap.data, value: 0n });
+  if (!parsed || parsed.name !== "swapExactTokensForTokens") throw new Error("V2_CALLDATA_MISMATCH");
+  const [amountIn, amountOutMin, path, to, deadline] = parsed.args;
+  if (BigInt(amountIn) !== r.amountIn || BigInt(amountOutMin) !== plan.amountOutMin || BigInt(deadline) !== BigInt(plan.deadline)
+    || path.length !== r.path.length || path.some((p: string, i: number) => !same(p, r.path[i])) || !same(path[0], r.tokenIn) || !same(path[path.length - 1], r.tokenOut) || !same(to, r.recipient)
+    || !same(plan.swap.to, plan.approval.spender) || !same(plan.swap.to, r.router) || !same(plan.approval.token, r.tokenIn) || plan.approval.amount !== r.amountIn || plan.swap.value !== 0n) throw new Error("V2_CALLDATA_MISMATCH");
+}
+
+/** Proves every leg at one block on all of its hosts and returns the exact chained output. */
+async function proveRoute(legs: V2RoutePlanLeg[], chainId: number, factory: string, router: string, amountIn: bigint, readers: V2Readers): Promise<{ block: number; out: bigint; states: V2PairState[] }> {
+  const block = Math.min(...await Promise.all(legs.map(l => readers.head(l.rpcs))));
+  const views = legs.map(l => ({ chainId, rpcs: l.rpcs, factory, pair: l.pair, base: { address: l.tokenIn }, quote: { address: l.tokenOut }, router }) as unknown as V2MarketSpec);
+  const states = await Promise.all(views.map(async v => { const [, state] = await Promise.all([assertRouter(v, readers, block), readV2PairState(v, readers, block)]); return state; }));
+  let amount = amountIn;
+  states.forEach((s, i) => { amount = v2AmountOut(amount, s.reserveBase, s.reserveQuote, legs[i].feeBps); });
+  return { block, out: amount, states };
+}
+
+/**
+ * Builds a Router02 swapExactTokensForTokens plan for a one- or two-leg route. `legs` are the
+ * list entries in swap order; they must share chain, factory and router and form a chain of
+ * distinct tokens starting at `tokenIn`. Mainnet execution stays locked.
+ */
+export async function buildV2RoutePlan(input: { legs: readonly V2MarketSpec[]; tokenIn: string; amountIn: bigint; slippageBps: number; recipient: string; nowSeconds: number; readers: V2Readers }): Promise<V2RoutePlan> {
+  const { legs: markets, amountIn, slippageBps, nowSeconds, readers } = input;
+  if (markets.length < 1 || markets.length > 2) throw new Error("V2_ROUTE_INVALID");
+  const first = markets[0];
+  assertExecutionChain(first.chainId);
+  if (typeof amountIn !== "bigint" || amountIn <= 0n) throw new Error("V2_AMOUNT_INVALID");
+  if (!Number.isInteger(slippageBps) || slippageBps < 0 || slippageBps > V2_MAX_SLIPPAGE_BPS) throw new Error("V2_SLIPPAGE_INVALID");
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) throw new Error("V2_DEADLINE_INVALID");
+  const recipient = normalize(input.recipient);
+  if (recipient === ZERO) throw new Error("V2_ADDRESS_INVALID");
+  if (!first.router) throw new Error("V2_ROUTER_MISSING");
+  const router = first.router.toLowerCase(), factory = first.factory.toLowerCase();
+  const legs: V2RoutePlanLeg[] = [];
+  let token = normalize(input.tokenIn);
+  for (const m of markets) {
+    if (m.chainId !== first.chainId || m.factory.toLowerCase() !== factory || !m.router || m.router.toLowerCase() !== router) throw new Error("V2_ROUTE_INVALID");
+    const o = orient(m, token);
+    legs.push({ marketId: m.id, rpcs: [...m.rpcs], pair: m.pair.toLowerCase(), tokenIn: o.tokenIn, tokenOut: o.tokenOut, feeBps: m.feeBps });
+    token = o.tokenOut;
+  }
+  const path = [legs[0].tokenIn, ...legs.map(l => l.tokenOut)];
+  if (new Set(path).size !== path.length) throw new Error("V2_ROUTE_INVALID");
+  const { block, out: expectedOut, states } = await proveRoute(legs, first.chainId, factory, router, amountIn, readers);
+  const amountOutMin = (expectedOut * BigInt(10_000 - slippageBps)) / 10_000n;
+  if (amountOutMin <= 0n) throw new Error("V2_AMOUNT_INVALID");
+  const deadline = nowSeconds + V2_DEADLINE_SECONDS;
+  const data = ROUTER.encodeFunctionData("swapExactTokensForTokens", [amountIn, amountOutMin, path, recipient, deadline]);
+  const base = {
+    chainId: first.chainId,
+    approval: { token: path[0], spender: router, amount: amountIn },
+    swap: { to: router, data, value: 0n as const },
+    amountOutMin, expectedOut, deadline,
+    route: { legs, factory, router, path, tokenIn: path[0], tokenOut: path[path.length - 1], amountIn, recipient, slippageBps, block },
+  };
+  const quoteFingerprint = keccak256(toUtf8Bytes(JSON.stringify(["realdex.v2-route-quote.v1", base.chainId, router, factory, path, legs.map(l => [l.pair, l.feeBps]), amountIn.toString(), amountOutMin.toString(), expectedOut.toString(), deadline, recipient, block, states.map(s => [s.reserveBase.toString(), s.reserveQuote.toString()])])));
+  const plan: V2RoutePlan = { ...base, quoteFingerprint };
+  assertRouteCalldata(plan);
+  return plan;
+}
+
+/** Re-proves every leg just before signing and recomputes the chained output; below the minimum aborts. */
+export async function revalidateV2RoutePlan(plan: V2RoutePlan, readers: V2Readers): Promise<{ expectedOut: bigint; block: number }> {
+  assertExecutionChain(plan.chainId);
+  assertRouteCalldata(plan);
+  const r = plan.route;
+  const { block, out } = await proveRoute(r.legs, plan.chainId, r.factory, r.router, r.amountIn, readers);
+  if (out < plan.amountOutMin) throw new Error("V2_QUOTE_BELOW_MINIMUM");
+  return { expectedOut: out, block };
+}
