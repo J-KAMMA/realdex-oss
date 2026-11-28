@@ -102,13 +102,13 @@ describe("bestV2Quote", () => {
 
 describe("buildV2SwapPlan", () => {
   it("refuses chains outside the fixed list without touching the network", async () => {
-    const ethereum = { ...univ2, id: "t-eth", chainId: 1 };
+    const ethereum = { ...univ2, id: "t-eth", chainId: 250 };
     const { readers, s } = chain(ethereum);
     await expect(buildV2SwapPlan({ market: ethereum, tokenIn: univ2.base.address, amountIn: 1n, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers })).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
     expect(s.calls).toBe(0);
-    expect(V2_EXECUTION_CHAIN_IDS).toEqual([84532, 8453, 42161]);
+    expect(V2_EXECUTION_CHAIN_IDS).toEqual([84532, 8453, 42161, 1, 137, 56, 43114]);
     expect(Object.isFrozen(V2_EXECUTION_CHAIN_IDS)).toBe(true);
-    expect(() => (V2_EXECUTION_CHAIN_IDS as number[]).push(1)).toThrow();
+    expect(() => (V2_EXECUTION_CHAIN_IDS as number[]).push(250)).toThrow();
   });
 
   it("builds a plan from agreed reserves with exact approval and a round-tripped calldata", async () => {
@@ -218,7 +218,7 @@ describe("revalidateV2SwapPlan", () => {
     await expect(revalidateV2SwapPlan({ ...p, amountOutMin: 1n }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2SwapPlan({ ...p, approval: { ...p.approval, amount: p.approval.amount + 1n } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2SwapPlan({ ...p, swap: { ...p.swap, to: "0x" + "3".repeat(40) } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
-    await expect(revalidateV2SwapPlan({ ...p, chainId: 1 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
+    await expect(revalidateV2SwapPlan({ ...p, chainId: 250 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
   });
 });
 
@@ -231,8 +231,8 @@ const tknUsdc = mk("t-tkn-usdc", tok("TKN", TKN, 18), sepolia.quote, "0x" + "a2"
 const OTHER = { factory: "0x" + "c1".repeat(20), router: "0x" + "c2".repeat(20) };
 const wethUsdcOther = mk("t-weth-usdc-other", sepolia.base, sepolia.quote, "0x" + "a3".repeat(20), OTHER);
 const tknWethOther = mk("t-tkn-weth-other", tok("TKN", TKN, 18), sepolia.base, "0x" + "a4".repeat(20), OTHER);
-const tknWethMain = { ...tknWeth, id: "t-tkn-weth-main", chainId: 1 };
-const wethUsdcMain = { ...sepolia, id: "t-weth-usdc-main", chainId: 1 };
+const tknWethMain = { ...tknWeth, id: "t-tkn-weth-main", chainId: 250 };
+const wethUsdcMain = { ...sepolia, id: "t-weth-usdc-main", chainId: 250 };
 const E18 = 10n ** 18n, E6 = 10n ** 6n;
 const deepRes: Record<string, V2Reserves> = {
   [tknWeth.id]: { reserveBase: 1000n * E18, reserveQuote: 10n * E18 },
@@ -255,7 +255,7 @@ describe("bestV2Route", () => {
     const only = await bestV2Route(universe, TKN, USDC, E18, readRes(deepRes), 84532);
     expect(only.every(r => r.chainId === 84532)).toBe(true);
     expect(only.map(r => r.id)).not.toContain(`${tknWeth.id}+${wethUsdcOther.id}`);
-    expect(out.filter(r => r.best).map(r => r.chainId).sort()).toEqual([1, 84532]);
+    expect(out.filter(r => r.best).map(r => r.chainId).sort()).toEqual([250, 84532]);
   });
 
   it("computes a two-hop output exactly as two sequential single hops", async () => {
@@ -384,6 +384,6 @@ describe("revalidateV2RoutePlan", () => {
     await expect(revalidateV2RoutePlan({ ...p, route: { ...p.route, path: [TKN, USDC.toLowerCase()] } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2RoutePlan({ ...p, route: { ...p.route, path: [TKN, bad, USDC.toLowerCase()] } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2RoutePlan({ ...p, amountOutMin: 1n }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
-    await expect(revalidateV2RoutePlan({ ...p, chainId: 1 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
+    await expect(revalidateV2RoutePlan({ ...p, chainId: 250 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
   });
 });

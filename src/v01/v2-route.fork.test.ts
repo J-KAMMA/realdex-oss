@@ -193,11 +193,15 @@ describe("Uniswap V2 swap on a Base Sepolia fork", () => {
   }, 120_000);
 });
 
-// The same exact-approval Router02 swap on forks of the two mainnets where signing is
+// The same exact-approval Router02 swap on forks of the mainnets where signing is
 // enabled. Each fork gets its own anvil; nothing is sent to the real chains.
 describe.each([
   { name: "Base", marketId: "base-univ2-weth-usdc", forkUrl: process.env.REALDEX_FORK_URL_BASE ?? "https://mainnet.base.org" },
   { name: "Arbitrum One", marketId: "arb-univ2-weth-usdc", forkUrl: process.env.REALDEX_FORK_URL_ARBITRUM ?? "https://arb1.arbitrum.io/rpc" },
+  { name: "Ethereum", marketId: "eth-univ2-weth-usdc", forkUrl: process.env.REALDEX_FORK_URL_ETHEREUM ?? "https://ethereum-rpc.publicnode.com" },
+  { name: "Polygon PoS", marketId: "polygon-quickv2-wpol-usdce", forkUrl: process.env.REALDEX_FORK_URL_POLYGON ?? "https://polygon.drpc.org" },
+  { name: "BNB Chain", marketId: "bnb-pancakev2-wbnb-usdt", forkUrl: process.env.REALDEX_FORK_URL_BNB ?? "https://bsc-dataseed.binance.org" },
+  { name: "Avalanche C-Chain", marketId: "avax-joev1-wavax-usdc", forkUrl: process.env.REALDEX_FORK_URL_AVALANCHE ?? "https://api.avax.network/ext/bc/C/rpc" },
 ])("Uniswap V2 swap on mainnet forks: $name", ({ marketId, forkUrl }) => {
   const m = parseMarketList(example).find(x => x.id === marketId)!;
   const port = 19545 + Math.floor(Math.random() * 1000);
