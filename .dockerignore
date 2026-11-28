@@ -1,0 +1,13 @@
+node_modules
+dist
+.git
+ci-output
+artifacts
+cache
+artifacts-v01-local
+coverage
+typechain-types
+*.log
+*.tsbuildinfo
+.env
+.env.*

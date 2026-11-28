@@ -23,8 +23,16 @@ node app/cli.mjs start        # start the node (read-only) and wallet services
 ```
 
 `start` prints a private wallet link; open it locally and do not share it.
-Options: `--directory PATH`, `--node-port 8787`, `--wallet-port 8790`.
-`start-realdex.sh` / `start-realdex.cmd` wrap the same command.
+Options: `--directory PATH`, `--node-port 8787`, `--wallet-port 8790`,
+`--ui-port 8780`, `--no-ui`. `start-realdex.sh` / `start-realdex.cmd` wrap the same command.
+
+After `pnpm build`, `start` also serves the web UI at `http://127.0.0.1:8780/`
+(loopback only; without a build it prints a reminder and starts the rest).
+Docker alternative: `docker build -t realdex .` then
+`docker run --rm -p 127.0.0.1:8780:8780 realdex`. The image sets `REALDEX_BIND_ALL=1`
+so the UI listens inside the container; publish it only on host loopback as shown.
+The node and wallet stay loopback-bound inside the container, so the container
+serves the UI only; use the host command above for the wallet.
 
 Tests: `pnpm test` (contracts, UI, release plan), `node app/ci.mjs --suite all
 --jobs 3 --output /new/path` (full local acceptance), `node dev/source-hygiene.mjs
