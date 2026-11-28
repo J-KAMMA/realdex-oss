@@ -9,10 +9,13 @@ import { agreedCall, readAgreedLogs, rpc, type AgreedLogWindow, type RawLog, typ
 
 export const V2_SWAP_TOPIC = id("Swap(address,uint256,uint256,uint256,uint256,address)");
 export const MARKET_LIST_SCHEMA = "realdex.market-list.v1";
+export const MARKET_LIST_SCHEMA_V2 = "realdex.market-list.v2";
+export const DEFAULT_FEE_BPS = 30;
 const MAX_MARKETS = 20;
+const ENTRY_KEYS = ["id", "label", "kind", "chainId", "blockSeconds", "rpcs", "factory", "pair", "base", "quote"] as const;
 
 export type MarketToken = { symbol: string; address: string; decimals: number };
-export type V2MarketSpec = { id: string; label: string; kind: "uniswap-v2"; chainId: number; blockSeconds: number; rpcs: string[]; factory: string; pair: string; base: MarketToken; quote: MarketToken };
+export type V2MarketSpec = { id: string; label: string; kind: "uniswap-v2"; chainId: number; blockSeconds: number; rpcs: string[]; factory: string; pair: string; base: MarketToken; quote: MarketToken; router: string | null; feeBps: number };
 
 function strict(value: unknown, keys: readonly string[], code: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(code);
@@ -28,12 +31,23 @@ function token(value: unknown): MarketToken {
   return { symbol: item.symbol, address: address(item.address), decimals: item.decimals as number };
 }
 
-/** Validates a user-supplied market list. Unknown fields, kinds or shapes are refused. */
+/** Entry keys: v1 is exactly the base set; v2 may add only `router` and `feeBps`. Anything else is refused. */
+function entry(value: unknown, v2: boolean): Record<string, unknown> {
+  if (!v2) return strict(value, ENTRY_KEYS, "MARKET_LIST_ENTRY_INVALID");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("MARKET_LIST_ENTRY_INVALID");
+  const item = value as Record<string, unknown>;
+  const keys = Object.keys(item);
+  if (keys.some(key => !(ENTRY_KEYS as readonly string[]).includes(key) && key !== "router" && key !== "feeBps") || ENTRY_KEYS.some(key => !(key in item))) throw new Error("MARKET_LIST_ENTRY_INVALID");
+  return item;
+}
+
+/** Validates a user-supplied market list (v1 or v2). Unknown fields, kinds or shapes are refused. */
 export function parseMarketList(input: unknown): V2MarketSpec[] {
   const list = strict(input, ["schema", "markets"], "MARKET_LIST_INVALID");
-  if (list.schema !== MARKET_LIST_SCHEMA || !Array.isArray(list.markets) || list.markets.length < 1 || list.markets.length > MAX_MARKETS) throw new Error("MARKET_LIST_INVALID");
+  const v2 = list.schema === MARKET_LIST_SCHEMA_V2;
+  if ((list.schema !== MARKET_LIST_SCHEMA && !v2) || !Array.isArray(list.markets) || list.markets.length < 1 || list.markets.length > MAX_MARKETS) throw new Error("MARKET_LIST_INVALID");
   const markets = list.markets.map((value): V2MarketSpec => {
-    const item = strict(value, ["id", "label", "kind", "chainId", "blockSeconds", "rpcs", "factory", "pair", "base", "quote"], "MARKET_LIST_ENTRY_INVALID");
+    const item = entry(value, v2);
     if (item.kind !== "uniswap-v2") throw new Error("MARKET_LIST_KIND_UNSUPPORTED");
     if (typeof item.id !== "string" || !/^[a-z0-9-]{1,48}$/.test(item.id) || typeof item.label !== "string" || item.label.length < 1 || item.label.length > 60) throw new Error("MARKET_LIST_ENTRY_INVALID");
     if (!Number.isSafeInteger(item.chainId) || (item.chainId as number) <= 0 || typeof item.blockSeconds !== "number" || !(item.blockSeconds > 0 && item.blockSeconds <= 60)) throw new Error("MARKET_LIST_ENTRY_INVALID");
@@ -41,7 +55,10 @@ export function parseMarketList(input: unknown): V2MarketSpec[] {
     const rpcs = assertDistinctPublicRpcEndpoints(item.rpcs as string[]);
     const base = token(item.base), quote = token(item.quote);
     if (base.address === quote.address) throw new Error("MARKET_LIST_ENTRY_INVALID");
-    return { id: item.id, label: item.label, kind: "uniswap-v2", chainId: item.chainId as number, blockSeconds: item.blockSeconds, rpcs, factory: address(item.factory), pair: address(item.pair), base, quote };
+    const router = "router" in item ? address(item.router) : null;
+    const feeBps = "feeBps" in item ? item.feeBps : DEFAULT_FEE_BPS;
+    if (!Number.isInteger(feeBps) || (feeBps as number) < 1 || (feeBps as number) > 100) throw new Error("MARKET_LIST_ENTRY_INVALID");
+    return { id: item.id, label: item.label, kind: "uniswap-v2", chainId: item.chainId as number, blockSeconds: item.blockSeconds, rpcs, factory: address(item.factory), pair: address(item.pair), base, quote, router, feeBps: feeBps as number };
   });
   if (new Set(markets.map(m => m.id)).size !== markets.length) throw new Error("MARKET_LIST_ENTRY_INVALID");
   return markets;
