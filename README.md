@@ -118,5 +118,5 @@ next release must be re-pinned. See `docs/LICENSING.md`.
 The software is provided as is, without warranty of any kind (AGPL-3.0 sections
 15 and 16). You are responsible for complying with the law that applies to you.
 
-Security reports: see `SECURITY.md`. Contributing: see `CONTRIBUTING.md`.
+Security reports: see `SECURITY.md` (design notes: `docs/SECURITY-DESIGN.md`). Contributing: see `CONTRIBUTING.md`.
 Earlier README text is kept in `docs/history/README-pre-release.md`.

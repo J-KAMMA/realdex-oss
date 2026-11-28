@@ -21,6 +21,8 @@ node app/ci.mjs --suite all --jobs 3 --output ci-output
 node app/verify.mjs --full --output acceptance-full
 ```
 
-Some suites contain checks that need the maintainers' internal planning files or
-git history; they skip themselves with an explicit reason when those files are
-absent. A self-review is not an independent security review.
+The source CI treats any skipped test as a failure. A self-review is not an
+independent security review.
+
+Bug reports and feature requests use the issue forms. Security problems go
+through the private report form; see `SECURITY.md`. Conduct: `CODE_OF_CONDUCT.md`.
