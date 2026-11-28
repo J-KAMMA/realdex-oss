@@ -84,8 +84,8 @@ to the listed pair. It approves exactly the input amount, sets the minimum
 output from the agreed reserves and your slippage (at most 5%), and sets a
 deadline of at most 5 minutes. It decodes its own calldata back to check it,
 re-reads the pool just before each signature, and stops if the quote has
-fallen below the minimum. **Swaps are enabled on Base Sepolia, Base and Arbitrum
-One.** Other chains are quote-and-compare only. The list is a constant in
+fallen below the minimum. **Swaps are enabled on Base Sepolia, Base, Arbitrum One, Ethereum, Polygon PoS, BNB Chain and Avalanche C-Chain.**
+Other chains are quote-and-compare only. The list is a constant in
 `src/v01/v2-route.ts` (`V2_EXECUTION_CHAIN_IDS`), not a setting. Mainnet swaps
 move real assets through unaudited software: use amounts you can afford to lose.
 Whether using or distributing it is lawful where you are is for you to check.

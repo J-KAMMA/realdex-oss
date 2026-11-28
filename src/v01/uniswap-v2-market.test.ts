@@ -12,7 +12,7 @@ const swap = (block: number, in0: bigint, in1: bigint, out0: bigint, out1: bigin
 
 describe("Uniswap V2 read-only market", () => {
   it("accepts the shipped example and refuses unknown fields, kinds and shared hosts", () => {
-    expect(parseMarketList(example).map(m => m.id)).toEqual(["base-univ2-weth-usdc", "base-sushiv2-weth-usdc", "base-baseswap-weth-usdc", "base-univ2-cbbtc-weth", "base-univ2-cbbtc-usdc", "arb-univ2-weth-usdc", "arb-sushiv2-weth-usdc", "arb-sushiv2-weth-usdce", "base-sepolia-univ2-weth-usdc"]);
+    expect(parseMarketList(example).map(m => m.id)).toEqual(["base-univ2-weth-usdc", "base-sushiv2-weth-usdc", "base-baseswap-weth-usdc", "base-univ2-cbbtc-weth", "base-univ2-cbbtc-usdc", "arb-univ2-weth-usdc", "arb-sushiv2-weth-usdc", "arb-sushiv2-weth-usdce", "eth-univ2-weth-usdc", "eth-sushiv2-weth-usdc", "polygon-quickv2-wpol-usdce", "polygon-sushiv2-wpol-usdce", "bnb-pancakev2-wbnb-usdt", "bnb-pancakev2-wbnb-usdc", "avax-joev1-wavax-usdc", "avax-pangolin-wavax-usdc", "base-sepolia-univ2-weth-usdc"]);
     const clone = () => JSON.parse(JSON.stringify(example));
     const extra = clone(); extra.markets[0].bogus = 1;
     expect(() => parseMarketList(extra)).toThrow("MARKET_LIST_ENTRY_INVALID");
@@ -26,9 +26,9 @@ describe("Uniswap V2 read-only market", () => {
     expect(() => parseMarketList(dup)).toThrow("MARKET_LIST_ENTRY_INVALID");
   });
 
-  it("gives every entry of one factory the same router and an explicit 30 bps fee", () => {
+  it("gives every entry of one factory the same router and an explicit fee (30 bps, PancakeSwap 25)", () => {
     const routers = new Map<string, Set<string | null>>();
-    for (const m of parseMarketList(example)) { routers.set(m.factory, (routers.get(m.factory) ?? new Set()).add(m.router)); expect(m.router).not.toBeNull(); expect(m.feeBps).toBe(30); }
+    for (const m of parseMarketList(example)) { routers.set(m.factory, (routers.get(m.factory) ?? new Set()).add(m.router)); expect(m.router).not.toBeNull(); expect(m.feeBps).toBe(m.id.startsWith("bnb-pancake") ? 25 : 30); }
     for (const set of routers.values()) expect(set.size).toBe(1);
     expect(parseMarketList(example).filter(m => m.factory === "0x8909dc15e40173ff4699343b6eb8132c65e18ec6").every(m => m.router === "0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24")).toBe(true);
   });
