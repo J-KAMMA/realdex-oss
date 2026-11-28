@@ -30,7 +30,8 @@
     "test:call-arity": "node scripts/checkContractCallArity.mjs",
     "verify:clean-room": "node scripts/verifyCleanRoomReproduction.mjs",
     "postbuild": "node scripts/stampReleaseId.mjs",
-    "test:fork": "vitest run --config vitest.fork.config.ts"
+    "test:fork": "vitest run --config vitest.fork.config.ts",
+    "test:cctp-fork": "vitest run --config vitest.cctp-fork.config.ts"
   },
   "dependencies": {
     "@circle-fin/adapter-solana-kit": "1.6.1",
