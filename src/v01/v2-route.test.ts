@@ -5,7 +5,11 @@ import { parseMarketList, type V2MarketSpec } from "./uniswap-v2-market";
 import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, bestV2Quote, bestV2Route, buildV2RoutePlan, buildV2SwapPlan, liveV2Readers, revalidateV2RoutePlan, revalidateV2SwapPlan, v2AmountOut, type V2Readers, type V2Reserves } from "./v2-route";
 
 const markets = parseMarketList(example);
-const univ2 = markets[0], sushi = markets[1], sepolia = markets[4];
+const byId = (id: string) => { const m = markets.find(x => x.id === id); if (!m) throw new Error("example entry missing: " + id); return m; };
+const univ2 = byId("base-univ2-weth-usdc"), sushi = byId("base-sushiv2-weth-usdc"), sepolia = byId("base-sepolia-univ2-weth-usdc");
+// The two Base WETH/USDC venues these quote tests were written against, pinned explicitly
+// so the example list can grow without changing what the tests mean.
+const baseWethUsdc = [univ2, sushi];
 const pad = (v: bigint | string) => (typeof v === "string" ? v.slice(2).toLowerCase() : v.toString(16)).padStart(64, "0");
 const RECIPIENT = "0x" + "ab".repeat(20);
 const NOW = 1_800_000_000;
@@ -61,7 +65,7 @@ describe("bestV2Quote", () => {
   const read = async (m: V2MarketSpec) => reserves[m.id] ?? { reserveBase: 10n ** 18n, reserveQuote: 3_000n * 10n ** 6n };
 
   it("returns every matching venue best-first with impact and a best flag", async () => {
-    const out = await bestV2Quote(markets, univ2.base.address, univ2.quote.address, 10n ** 18n, read, 8453);
+    const out = await bestV2Quote(baseWethUsdc, univ2.base.address, univ2.quote.address, 10n ** 18n, read, 8453);
     expect(out.map(q => q.marketId)).toEqual([sushi.id, univ2.id]);
     expect(out.map(q => q.best)).toEqual([true, false]);
     expect(out[0].amountOut).toBe(v2AmountOut(10n ** 18n, 50n * 10n ** 18n, 160_000n * 10n ** 6n, 30));
@@ -71,7 +75,7 @@ describe("bestV2Quote", () => {
   });
 
   it("handles the reverse direction through the same reserves", async () => {
-    const out = await bestV2Quote(markets, univ2.quote.address, univ2.base.address, 3_000n * 10n ** 6n, read, 8453);
+    const out = await bestV2Quote(baseWethUsdc, univ2.quote.address, univ2.base.address, 3_000n * 10n ** 6n, read, 8453);
     expect(out[0].tokenIn).toBe(univ2.quote.address);
     const outs = [sushi.id, univ2.id].map(id => v2AmountOut(3_000n * 10n ** 6n, reserves[id].reserveQuote, reserves[id].reserveBase, 30));
     expect(out.map(q => q.amountOut)).toEqual(outs.sort((x, y) => (x > y ? -1 : 1)));
@@ -80,19 +84,19 @@ describe("bestV2Quote", () => {
   it("never compares venues on different chains", async () => {
     const other: V2MarketSpec = { ...univ2, id: "other-chain-weth-usdc", chainId: 1 };
     const rich = async (m: V2MarketSpec) => (m.chainId === 1 ? { reserveBase: 10_000n * 10n ** 18n, reserveQuote: 40_000_000n * 10n ** 6n } : read(m));
-    const all = await bestV2Quote([...markets, other], univ2.base.address, univ2.quote.address, 10n ** 18n, rich);
+    const all = await bestV2Quote([...baseWethUsdc, other], univ2.base.address, univ2.quote.address, 10n ** 18n, rich);
     expect(all.map(q => q.chainId)).toEqual([1, 8453, 8453]);
     expect(all.filter(q => q.best).map(q => q.chainId)).toEqual([1, 8453]);
     expect(all.find(q => q.chainId === 8453 && q.best)!.marketId).toBe(sushi.id);
-    const only = await bestV2Quote([...markets, other], univ2.base.address, univ2.quote.address, 10n ** 18n, rich, 8453);
+    const only = await bestV2Quote([...baseWethUsdc, other], univ2.base.address, univ2.quote.address, 10n ** 18n, rich, 8453);
     expect(only.every(q => q.chainId === 8453)).toBe(true);
   });
 
   it("leaves out empty pools and unrelated pairs, and refuses a zero amount", async () => {
-    const empty = await bestV2Quote(markets, univ2.base.address, univ2.quote.address, 10n ** 18n, async m => (m.id === univ2.id ? { reserveBase: 0n, reserveQuote: 0n } : read(m)), 8453);
+    const empty = await bestV2Quote(baseWethUsdc, univ2.base.address, univ2.quote.address, 10n ** 18n, async m => (m.id === univ2.id ? { reserveBase: 0n, reserveQuote: 0n } : read(m)), 8453);
     expect(empty.map(q => q.marketId)).toEqual([sushi.id]);
-    expect(await bestV2Quote(markets, univ2.base.address, "0x" + "5".repeat(40), 1n, read)).toEqual([]);
-    await expect(bestV2Quote(markets, univ2.base.address, univ2.quote.address, 0n, read)).rejects.toThrow("V2_AMOUNT_INVALID");
+    expect(await bestV2Quote(baseWethUsdc, univ2.base.address, "0x" + "5".repeat(40), 1n, read)).toEqual([]);
+    await expect(bestV2Quote(baseWethUsdc, univ2.base.address, univ2.quote.address, 0n, read)).rejects.toThrow("V2_AMOUNT_INVALID");
   });
 });
 
