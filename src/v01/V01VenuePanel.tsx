@@ -7,7 +7,7 @@ import { readV2Journal, recordV2Sent, refreshV2Entry, updateV2Journal, type V2Jo
 
 // Swap panel for an existing Uniswap V2-style pool from the user's own market list.
 // Quotes compare every listed venue of the same pair on the same chain. Signing is
-// possible only on test networks (V2_EXECUTION_CHAIN_IDS); mainnet stays locked
+// possible only on the chains in V2_EXECUTION_CHAIN_IDS (Base Sepolia, Base, Arbitrum One);
 // until the owner's legal review. Every step re-proves the venue on two RPC hosts.
 
 type Eip1193 = { request(args: { method: string; params?: unknown[] }): Promise<unknown> };
@@ -110,7 +110,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
   const fmt = (value: bigint, decimals: number) => Number(formatUnits(value, decimals)).toLocaleString("ja-JP", { maximumFractionDigits: 6 });
   return <section className="v01-card v01-swap v01-venue" aria-labelledby="venue-title">
     <h2 id="venue-title"><span className="v01-num" aria-hidden="true">⇄</span>{market.base.symbol}/{market.quote.symbol}</h2>
-    {!executable && <p className="v01-lock" role="status">🔒 本番チェーンの交換は法務確認まで停止中 · 見積りと比較のみ</p>}
+    {!executable && <p className="v01-lock" role="status">🔒 このチェーンの交換は有効にしていません · 見積りと比較のみ</p>}
     <div className="v01-row v01-row-wide">
       <label>売る<select value={sellBase ? "base" : "quote"} disabled={busy} onChange={e => { setSellBase(e.target.value === "base"); reset(); }}>
         <option value="base">{market.base.symbol} → {market.quote.symbol}</option><option value="quote">{market.quote.symbol} → {market.base.symbol}</option></select></label>
@@ -136,6 +136,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
       <dt>手数料</dt><dd>{plan.route.legs.map(l => l.feeBps / 100 + "%").join(" + ")} · プールの流動性提供者へ。RealDEX の取り分はありません</dd>
       <dt>期限</dt><dd>{new Date(plan.deadline * 1000).toLocaleTimeString()}</dd>
     </dl>
+      {plan.chainId !== 84532 && <p className="v01-lock">⚠ 本番チェーンの実際の資産です。未監査のソフトです。失っても困らない額で使ってください。</p>}
       <p className="v01-caution">承認と交換は別の取引です。送信前に2つのRPCで取引先と価格をもう一度確かめます。送信後は取り消せるとは限りません。</p>
       <button type="button" className="v01-primary" disabled={busy} onClick={execute}>署名して交換（ウォレットで確認）</button>
     </div>}
@@ -157,7 +158,7 @@ const JOURNAL_LABEL: Record<V2JournalEntry["status"], string> = { approving: "�
 
 function message(reason: unknown): string {
   const code = reason instanceof Error ? reason.message : "";
-  if (code === "V2_EXECUTION_MAINNET_LOCKED") return "本番チェーンの交換は法務確認まで停止しています。";
+  if (code === "V2_EXECUTION_MAINNET_LOCKED") return "このチェーンの交換は有効にしていません。";
   if (code === "WALLET_NETWORK_CHANGED") return "ウォレットをこのプールのチェーンに合わせてください。自動では切り替えません。";
   if (code === "V2_QUOTE_BELOW_MINIMUM") return "価格が動き、最低受取を下回りました。送信していません。見積りからやり直してください。";
   if (code === "V2_NO_LIQUIDITY") return "この組み合わせで流動性のあるプールが一覧にありません。";

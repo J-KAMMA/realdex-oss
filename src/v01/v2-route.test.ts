@@ -101,13 +101,14 @@ describe("bestV2Quote", () => {
 });
 
 describe("buildV2SwapPlan", () => {
-  it("locks mainnet execution without touching the network, and the list is fixed", async () => {
-    const { readers, s } = chain(univ2);
-    await expect(buildV2SwapPlan({ market: univ2, tokenIn: univ2.base.address, amountIn: 1n, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers })).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
+  it("refuses chains outside the fixed list without touching the network", async () => {
+    const ethereum = { ...univ2, id: "t-eth", chainId: 1 };
+    const { readers, s } = chain(ethereum);
+    await expect(buildV2SwapPlan({ market: ethereum, tokenIn: univ2.base.address, amountIn: 1n, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers })).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
     expect(s.calls).toBe(0);
-    expect(V2_EXECUTION_CHAIN_IDS).toEqual([84532]);
+    expect(V2_EXECUTION_CHAIN_IDS).toEqual([84532, 8453, 42161]);
     expect(Object.isFrozen(V2_EXECUTION_CHAIN_IDS)).toBe(true);
-    expect(() => (V2_EXECUTION_CHAIN_IDS as number[]).push(8453)).toThrow();
+    expect(() => (V2_EXECUTION_CHAIN_IDS as number[]).push(1)).toThrow();
   });
 
   it("builds a plan from agreed reserves with exact approval and a round-tripped calldata", async () => {
@@ -217,7 +218,7 @@ describe("revalidateV2SwapPlan", () => {
     await expect(revalidateV2SwapPlan({ ...p, amountOutMin: 1n }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2SwapPlan({ ...p, approval: { ...p.approval, amount: p.approval.amount + 1n } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2SwapPlan({ ...p, swap: { ...p.swap, to: "0x" + "3".repeat(40) } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
-    await expect(revalidateV2SwapPlan({ ...p, chainId: 8453 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
+    await expect(revalidateV2SwapPlan({ ...p, chainId: 1 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
   });
 });
 
@@ -383,6 +384,6 @@ describe("revalidateV2RoutePlan", () => {
     await expect(revalidateV2RoutePlan({ ...p, route: { ...p.route, path: [TKN, USDC.toLowerCase()] } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2RoutePlan({ ...p, route: { ...p.route, path: [TKN, bad, USDC.toLowerCase()] } }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
     await expect(revalidateV2RoutePlan({ ...p, amountOutMin: 1n }, readers)).rejects.toThrow("V2_CALLDATA_MISMATCH");
-    await expect(revalidateV2RoutePlan({ ...p, chainId: 8453 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
+    await expect(revalidateV2RoutePlan({ ...p, chainId: 1 }, readers)).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
   });
 });

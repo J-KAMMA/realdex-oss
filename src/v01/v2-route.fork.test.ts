@@ -192,3 +192,56 @@ describe("Uniswap V2 swap on a Base Sepolia fork", () => {
     expect(await view(tkn, ERC20.encodeFunctionData("allowance", [from, plan.approval.spender]))).toBe(0n);
   }, 120_000);
 });
+
+// The same exact-approval Router02 swap on forks of the two mainnets where signing is
+// enabled. Each fork gets its own anvil; nothing is sent to the real chains.
+describe.each([
+  { name: "Base", marketId: "base-univ2-weth-usdc", forkUrl: process.env.REALDEX_FORK_URL_BASE ?? "https://mainnet.base.org" },
+  { name: "Arbitrum One", marketId: "arb-univ2-weth-usdc", forkUrl: process.env.REALDEX_FORK_URL_ARBITRUM ?? "https://arb1.arbitrum.io/rpc" },
+])("Uniswap V2 swap on mainnet forks: $name", ({ marketId, forkUrl }) => {
+  const m = parseMarketList(example).find(x => x.id === marketId)!;
+  const port = 19545 + Math.floor(Math.random() * 1000);
+  const url = `http://127.0.0.1:${port}`;
+  let proc: ChildProcess;
+  let n = 0;
+  const rpcCall = async (method: string, params: unknown[] = []): Promise<any> => {
+    const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++n, method, params }) });
+    const body = await response.json() as { result?: unknown; error?: { message: string } };
+    if (body.error) throw new Error(body.error.message);
+    return body.result;
+  };
+  const sendTx = async (from: string, to: string, data: string, value = 0n) => {
+    const hash = await rpcCall("eth_sendTransaction", [{ from, to, data, value: "0x" + value.toString(16) }]);
+    for (let i = 0; i < 100; i++) { const r = await rpcCall("eth_getTransactionReceipt", [hash]); if (r) return r as { status: string }; await new Promise(res => setTimeout(res, 200)); }
+    throw new Error("receipt not found: " + hash);
+  };
+  const read = async (to: string, data: string) => BigInt(await rpcCall("eth_call", [{ to, data }, "latest"]));
+  const forkReaders: V2Readers = {
+    chainId: async () => Number(BigInt(await rpcCall("eth_chainId"))),
+    head: async () => Number(BigInt(await rpcCall("eth_blockNumber"))),
+    call: async (_rpcs, to, data, block) => String(await rpcCall("eth_call", [{ to, data }, "0x" + block.toString(16)])).toLowerCase(),
+  };
+
+  beforeAll(async () => {
+    proc = spawn(ANVIL, ["--fork-url", forkUrl, "--port", String(port), "--silent"], { stdio: "ignore" });
+    for (let i = 0; i < 150; i++) { try { await rpcCall("eth_blockNumber"); return; } catch { await new Promise(r => setTimeout(r, 300)); } }
+    throw new Error("anvil did not start");
+  }, 90_000);
+  afterAll(() => { proc?.kill("SIGTERM"); });
+
+  it("approves exactly, swaps WETH for USDC through Router02 and receives exactly the quote", async () => {
+    expect(await forkReaders.chainId(m.rpcs)).toBe(m.chainId);
+    const [from] = await rpcCall("eth_accounts") as string[];
+    const weth = m.base.address, usdc = m.quote.address;
+    expect((await sendTx(from, weth, ERC20.encodeFunctionData("deposit"), 10n ** 17n)).status).toBe("0x1");
+    const now = Number(BigInt((await rpcCall("eth_getBlockByNumber", ["latest", false])).timestamp));
+    const plan = await buildV2SwapPlan({ market: m, tokenIn: weth, amountIn: 10n ** 16n, slippageBps: 50, recipient: from, nowSeconds: now, readers: forkReaders });
+    expect(plan.chainId).toBe(m.chainId);
+    const before = await read(usdc, ERC20.encodeFunctionData("balanceOf", [from]));
+    expect((await sendTx(from, plan.approval.token, ERC20.encodeFunctionData("approve", [plan.approval.spender, plan.approval.amount]))).status).toBe("0x1");
+    await revalidateV2SwapPlan(plan, forkReaders);
+    expect((await sendTx(from, plan.swap.to, plan.swap.data)).status).toBe("0x1");
+    expect(await read(usdc, ERC20.encodeFunctionData("balanceOf", [from])) - before).toBe(plan.expectedOut);
+    expect(await read(weth, ERC20.encodeFunctionData("allowance", [from, plan.approval.spender]))).toBe(0n);
+  }, 180_000);
+});

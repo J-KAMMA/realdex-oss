@@ -6,8 +6,9 @@ import type { V2MarketSpec } from "./uniswap-v2-market";
 // approves anything: it only reads (agreed across every listed host) and builds a plan
 // that the caller must still show to the user and have signed locally.
 
-// Mainnet execution waits for an owner legal review; this list is a constant, not configurable.
-export const V2_EXECUTION_CHAIN_IDS: readonly number[] = Object.freeze([84532]);
+// Chains where signing is enabled: Base Sepolia, Base and Arbitrum One (owner decision
+// 2026-11-28). A constant, not a setting; every other chain is refused before any read.
+export const V2_EXECUTION_CHAIN_IDS: readonly number[] = Object.freeze([84532, 8453, 42161]);
 export const V2_DEADLINE_SECONDS = 300;
 export const V2_MAX_SLIPPAGE_BPS = 500;
 const CONFIRMATIONS = 2;
