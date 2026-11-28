@@ -61,16 +61,34 @@ export function toCandles(trades: readonly V01Trade[], intervalSeconds: number):
 
 /** One JSON-RPC call: bounded time and size, credential-free, any error fails closed. */
 export async function rpc(endpoint: string, method: string, params: unknown[], fetchImpl: typeof fetch = fetch): Promise<unknown> {
+  // Free public hosts answer bursts with 429 or 5xx. Retry those (and network errors)
+  // twice with back-off; any other refusal, such as a block-range limit, fails at once.
+  for (let attempt = 0; ; attempt++) {
+    try { return await rpcOnce(endpoint, method, params, fetchImpl); }
+    catch (error) {
+      if (!(error instanceof TransientRpcError) || attempt >= 2) throw new Error("V01_PRICE_RPC_FAILED");
+      await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+    }
+  }
+}
+
+class TransientRpcError extends Error {}
+
+async function rpcOnce(endpoint: string, method: string, params: unknown[], fetchImpl: typeof fetch): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8_000);
   try {
     const response = await fetchImpl(endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: controller.signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
+    if (response.status === 429 || response.status >= 500) throw new TransientRpcError("V01_PRICE_RPC_BUSY");
     const text = await response.text();
     if (!response.ok || text.length > MAX_RESPONSE_BYTES) throw new Error("V01_PRICE_RPC_FAILED");
     const body = JSON.parse(text) as { result?: unknown; error?: unknown };
     if (body.error !== undefined || body.result === undefined) throw new Error("V01_PRICE_RPC_FAILED");
     return body.result;
-  } catch { throw new Error("V01_PRICE_RPC_FAILED"); } finally { clearTimeout(timer); }
+  } catch (error) {
+    if (error instanceof TransientRpcError || (error as Error)?.name === "AbortError" || error instanceof TypeError) throw new TransientRpcError("V01_PRICE_RPC_BUSY");
+    throw new Error("V01_PRICE_RPC_FAILED");
+  } finally { clearTimeout(timer); }
 }
 
 export const hex = (value: number) => "0x" + value.toString(16);

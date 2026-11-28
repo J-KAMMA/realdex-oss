@@ -53,6 +53,13 @@ main.v01-main > :not(.v01-intro, .v01-chart, .v01-workspace) { grid-column:1; }
 .v01-markets [role="tab"][aria-selected="true"] { color:#e9fff2; border-bottom-color:#a0ffb7; background:#0d2118; }
 .v01-markets small { color:#8fae9b; font-size:.72rem; }
 .v01-markets [role="alert"] { font-size:.85rem; margin-left:.5rem; }
+.v01-lock { margin:.4rem 0; padding:.5rem .7rem; border:1px solid #a68743; border-radius:.5rem; color:#ffe4a9; background:#302a18; font-size:.85rem; }
+.v01-venues { width:100%; margin:.6rem 0; border-collapse:collapse; font-size:.85rem; font-variant-numeric:tabular-nums; }
+.v01-venues th { color:#8fae9b; font-weight:500; text-align:left; padding:.25rem .3rem; border-bottom:1px solid #1f3a2b; }
+.v01-venues td { padding:.3rem; border-bottom:1px solid #14271d; }
+.v01-venues td:nth-child(n+3), .v01-venues th:nth-child(n+3) { text-align:right; }
+.v01-venues input { width:auto; min-height:0; }
+.v01-venues .v01-best td { color:#a0ffb7; }
 .v01-card .v01-flip { justify-self:center; min-height:2rem; width:2.4rem; padding:0; font-size:1.1rem; border-radius:50%; }
 .v01-workspace .v01-row-wide { grid-template-columns:1fr; }
 /* A finished step shrinks to its heading, status and re-run button so the swap card rises. */

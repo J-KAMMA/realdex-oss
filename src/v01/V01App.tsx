@@ -25,6 +25,8 @@ import { REVIEWED_V01_CONFIGURATION, type ReviewedV01Configuration } from "./rev
 import { canCloseV01Operation, clearActiveV01Operation, readActiveV01Operation, saveActiveV01Operation, persistV01SendAttempt, withV01OperationLock, type ActiveV01Operation } from "./active-operation";
 import { readV01Market, type V01Market } from "./price-history";
 import { V01PriceChart, type ChartMarketTab } from "./V01PriceChart";
+import { V01VenuePanel } from "./V01VenuePanel";
+import { V2_EXECUTION_CHAIN_IDS } from "./v2-route";
 import { parseMarketList, readV2Market, type V2MarketSpec } from "./uniswap-v2-market";
 import exampleMarketList from "./market-list.example.json";
 import "./v01.css";
@@ -128,8 +130,9 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
   };
   const autoLoaded = useRef(false);
   useEffect(() => { if (autoLoaded.current || import.meta.env.MODE === "test") return; autoLoaded.current = true; void loadMarket("local"); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const chartTabs: ChartMarketTab[] = [{ id: "local", label: "AMBR/JADE · 検証用プール · Base Sepolia", base: "AMBR", quote: "JADE", readOnly: false },
-    ...markets.map(m => ({ id: m.id, label: m.label, base: m.base.symbol, quote: m.quote.symbol, readOnly: true }))];
+  const externalMarket = markets.find(m => m.id === chartMarket);
+  const chartTabs: ChartMarketTab[] = [{ id: "local", label: "AMBR/JADE · 検証用プール · Base Sepolia", base: "AMBR", quote: "JADE", sub: "検証用", readOnly: false },
+    ...markets.map(m => ({ id: m.id, label: m.label, base: m.base.symbol, quote: m.quote.symbol, sub: m.label.split(" · ").slice(1).join(" · ").replace(" V2", "").replace(" (test network)", ""), readOnly: !(m.router && V2_EXECUTION_CHAIN_IDS.includes(m.chainId)) }))];
   const verify = () => run(async () => {
     if (!configuration) throw new Error("V01_REVIEWED_PROFILE_REQUIRED");
     invalidateSession(); if (currentProfile.current) invalidateV01Profile(currentProfile.current);
@@ -303,6 +306,7 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
       <V01PriceChart market={market} state={chartState} onRefresh={() => void loadMarket()} canRefresh={chartMarket !== "local" || (!!configuration && !!rpcA.trim() && !!rpcB.trim())}
         tabs={chartTabs} selected={chartMarket} onSelect={selectChartMarket} onLoadList={loadMarketList} onLoadExample={markets.length ? undefined : () => adoptMarketList(exampleMarketList)} listError={listError} />
       <div className="v01-workspace">
+        {externalMarket && <V01VenuePanel key={externalMarket.id} market={externalMarket} markets={markets} wallet={wallets.selection === "explicit" ? wallets.selected?.provider : undefined} />}
         <section className={`v01-card v01-step${fresh ? " v01-done" : ""}`} aria-labelledby="verify-title"><h2 id="verify-title"><span className="v01-num" aria-hidden="true">{fresh ? "✓" : "1"}</span>固定対象を検証</h2>
           {!configuration && <p className="v01-warning" role="status">承認済みの配置記録が未設定です。現在は接続・承認・交換を開始できません。実測前のアドレスは使用しません。</p>}
           <div className="v01-row">
@@ -320,7 +324,7 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
           <div className="v01-actions"><button disabled={busy || !fresh || wallets.selection !== "explicit" || !isV01WalletCandidate(wallets.selected)} onClick={connect}>選択したウォレットに接続</button>
             <p className="v01-address v01-state">{account || "未接続"}</p></div>
         </section>
-        <section className="v01-card v01-swap" aria-labelledby="swap-title"><h2 id="swap-title"><span className="v01-num" aria-hidden="true">3</span>交換内容を確認</h2>
+        <section className="v01-card v01-swap" aria-labelledby="swap-title" hidden={!!externalMarket}><h2 id="swap-title"><span className="v01-num" aria-hidden="true">3</span>交換内容を確認</h2>
           <div className="v01-row v01-row-wide">
             <label>交換方向<select value={reverse ? "reverse" : "forward"} disabled={busy} onChange={e => { setReverse(e.target.value === "reverse"); setBundle(undefined); }}><option value="forward">AMBR → JADE</option><option value="reverse">JADE → AMBR</option></select></label>
             <button type="button" className="v01-flip" aria-label="交換方向を入れ替える" title="入れ替え" disabled={busy} onClick={() => { setReverse(!reverse); setBundle(undefined); }}>⇅</button>

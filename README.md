@@ -70,10 +70,24 @@ project ships no list. `src/v01/market-list.example.json` is an example: three
 Uniswap V2 pairs on Base, loaded only when you press 例. Each entry names a
 factory, a pair, both tokens with their decimals, and two independent public
 RPC hosts. A pair is shown only if every host agrees that the factory maps the
-two tokens to exactly that pair, and that the decimals match. These markets are
-display-only: RealDEX does not build, sign or send transactions for them.
+two tokens to exactly that pair, and that the decimals match.
 Free public hosts often limit eth_getLogs. When no two hosts return agreed
 history, the view shows the agreed current price only.
+
+Best quote and swap. For a selected pair, RealDEX quotes every listed venue of
+the same two tokens on the same chain (exact Uniswap V2 formula per venue fee)
+and marks the best. A list entry with a `router` (schema
+`realdex.market-list.v2`) can be swapped through Router02
+`swapExactTokensForTokens`. Before signing, the plan proves on both hosts that
+the router belongs to the listed factory and that the factory maps the tokens
+to the listed pair. It approves exactly the input amount, sets the minimum
+output from the agreed reserves and your slippage (at most 5%), and sets a
+deadline of at most 5 minutes. It decodes its own calldata back to check it,
+re-reads the pool just before each signature, and stops if the quote has
+fallen below the minimum. **Swaps are enabled only on test networks
+(Base Sepolia).** Mainnet venues are quote-and-compare only. The lock is a
+constant in `src/v01/v2-route.ts` (`V2_EXECUTION_CHAIN_IDS`), not a setting.
+It stays until the distribution model has had a legal review.
 
 ## Networks and contracts
 
