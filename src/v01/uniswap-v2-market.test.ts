@@ -12,7 +12,7 @@ const swap = (block: number, in0: bigint, in1: bigint, out0: bigint, out1: bigin
 
 describe("Uniswap V2 read-only market", () => {
   it("accepts the shipped example and refuses unknown fields, kinds and shared hosts", () => {
-    expect(parseMarketList(example).map(m => m.id)).toEqual(["base-univ2-weth-usdc", "base-sushiv2-weth-usdc", "base-univ2-cbbtc-weth", "base-univ2-cbbtc-usdc", "base-sepolia-univ2-weth-usdc"]);
+    expect(parseMarketList(example).map(m => m.id)).toEqual(["base-univ2-weth-usdc", "base-sushiv2-weth-usdc", "base-baseswap-weth-usdc", "base-univ2-cbbtc-weth", "base-univ2-cbbtc-usdc", "arb-univ2-weth-usdc", "arb-sushiv2-weth-usdc", "arb-sushiv2-weth-usdce", "base-sepolia-univ2-weth-usdc"]);
     const clone = () => JSON.parse(JSON.stringify(example));
     const extra = clone(); extra.markets[0].bogus = 1;
     expect(() => parseMarketList(extra)).toThrow("MARKET_LIST_ENTRY_INVALID");
@@ -26,8 +26,15 @@ describe("Uniswap V2 read-only market", () => {
     expect(() => parseMarketList(dup)).toThrow("MARKET_LIST_ENTRY_INVALID");
   });
 
+  it("gives every entry of one factory the same router and an explicit 30 bps fee", () => {
+    const routers = new Map<string, Set<string | null>>();
+    for (const m of parseMarketList(example)) { routers.set(m.factory, (routers.get(m.factory) ?? new Set()).add(m.router)); expect(m.router).not.toBeNull(); expect(m.feeBps).toBe(30); }
+    for (const set of routers.values()) expect(set.size).toBe(1);
+    expect(parseMarketList(example).filter(m => m.factory === "0x8909dc15e40173ff4699343b6eb8132c65e18ec6").every(m => m.router === "0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24")).toBe(true);
+  });
+
   it("keeps v1 lists unchanged (no router, 30 bps) and refuses router or feeBps there", () => {
-    const v1 = { schema: "realdex.market-list.v1", markets: example.markets.filter(m => !("router" in m) && m.chainId === 8453) };
+    const v1 = { schema: "realdex.market-list.v1", markets: example.markets.filter(m => m.chainId === 8453).slice(0, 2).map(({ router: _r, feeBps: _f, ...rest }) => rest) };
     const parsed = parseMarketList(v1);
     expect(parsed.map(m => [m.router, m.feeBps])).toEqual([[null, 30], [null, 30]]);
     const withRouter = JSON.parse(JSON.stringify(v1)); withRouter.markets[0].router = "0x" + "1".repeat(40);
@@ -39,7 +46,7 @@ describe("Uniswap V2 read-only market", () => {
   it("v2 lists carry an optional router and an integer feeBps of 1 to 100", () => {
     const list = parseMarketList(example);
     expect(list[0]).toMatchObject({ router: "0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24", feeBps: 30 });
-    expect(list[2]).toMatchObject({ router: null, feeBps: 30 });
+    expect(list[3]).toMatchObject({ id: "base-univ2-cbbtc-weth", router: "0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24", feeBps: 30 });
     const clone = () => JSON.parse(JSON.stringify(example));
     for (const bad of [0, 101, 30.5, "30", null]) { const l = clone(); l.markets[0].feeBps = bad; expect(() => parseMarketList(l)).toThrow("MARKET_LIST_ENTRY_INVALID"); }
     const badRouter = clone(); badRouter.markets[0].router = "0x123";
