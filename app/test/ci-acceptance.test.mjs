@@ -94,11 +94,15 @@ test('The public reader gate is not a local runtime gate and is not read as TAP'
 test('The file excluded from the offline suite is the file the live config includes',()=>{
  const offline=fs.readFileSync(new URL('../../vitest.config.ts',import.meta.url),'utf8');
  const live=fs.readFileSync(new URL('../../vitest.live.config.ts',import.meta.url),'utf8');
+ const fork=fs.readFileSync(new URL('../../vitest.fork.config.ts',import.meta.url),'utf8');
  const file='src/release/v01-public-verification.test.ts';
- assert.ok(offline.includes(`exclude: [...configDefaults.exclude, "${file}"]`),'the offline suite must exclude exactly that file, and keep vitest\'s own defaults');
+ const forkFile='src/v01/v2-route.fork.test.ts';
+ assert.ok(offline.includes(`exclude: [...configDefaults.exclude, "${file}", "${forkFile}"]`),'the offline suite must exclude exactly those files, and keep vitest\'s own defaults');
  assert.ok(live.includes(`include: ["${file}"]`),'the live config must include exactly that file');
+ assert.ok(fork.includes(`include: ["${forkFile}"]`),'the fork config must include exactly the fork test');
  // The key, not the word: the comment above it says "excluded" several times.
  assert.ok(!/^\s*exclude\s*:/m.test(live),'the live config must not exclude the only file it runs');
+ assert.ok(!/^\s*exclude\s*:/m.test(fork),'the fork config must not exclude the only file it runs');
 });
 test('Source package bytes and their pinned snapshot hash must agree',()=>{
  const f=fixture();f.options.readSource=()=>Buffer.from(f.packageBytes+'changed');assert.throws(f.evaluate,/CI_SOURCE_MANIFEST/);
