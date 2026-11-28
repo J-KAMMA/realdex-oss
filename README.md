@@ -89,6 +89,13 @@ fallen below the minimum. **Swaps are enabled only on test networks
 constant in `src/v01/v2-route.ts` (`V2_EXECUTION_CHAIN_IDS`), not a setting.
 It stays until the distribution model has had a legal review.
 
+`pnpm test:fork` (with `REALDEX_ANVIL=/path/to/anvil`) runs a real swap through
+the Uniswap V2 Router02 on a local anvil fork of Base Sepolia. It checks that the
+amount received equals the quote exactly and that the approval is fully used.
+When another trade moves the price first, it checks that the pre-sign check stops
+the swap and that the router itself reverts below the signed minimum. No key is
+loaded and nothing is sent to a public network.
+
 ## Networks and contracts
 
 The project ships no contract address and runs no frontend, relay or default
