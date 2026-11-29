@@ -60,6 +60,10 @@ main.v01-main > :not(.v01-intro, .v01-chart, .v01-workspace) { grid-column:1; }
 .v01-venues td:nth-child(n+3), .v01-venues th:nth-child(n+3) { text-align:right; }
 .v01-venues input { width:auto; min-height:0; }
 .v01-venues .v01-best td { color:#a0ffb7; }
+.v01-speed { display:grid; gap:.25rem; margin:.4rem 0 .6rem; font-size:.9rem; color:#b0c8ba; }
+.v01-speed label { display:flex !important; align-items:center; gap:.45rem; margin:0 !important; }
+.v01-speed input { width:auto !important; min-height:0 !important; }
+.v01-markets .v01-addlist[aria-pressed="true"] { color:#e9fff2; border-color:#3f7a57; background:#163a26; }
 .v01-journal { margin-top:.6rem; font-size:.85rem; }
 .v01-journal ul { list-style:none; margin:.3rem 0 0; padding:0; display:grid; gap:.3rem; }
 .v01-journal li { display:flex; flex-wrap:wrap; align-items:center; gap:.3rem .5rem; color:#b0c8ba; }

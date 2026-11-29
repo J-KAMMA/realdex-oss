@@ -26,6 +26,7 @@ import { canCloseV01Operation, clearActiveV01Operation, readActiveV01Operation, 
 import { readV01Market, type V01Market } from "./price-history";
 import { V01PriceChart, type ChartMarketTab } from "./V01PriceChart";
 import { V01VenuePanel } from "./V01VenuePanel";
+import { V01BridgePanel } from "./V01BridgePanel";
 import { V2_EXECUTION_CHAIN_IDS } from "./v2-route";
 import { parseMarketList, readV2Market, type V2MarketSpec } from "./uniswap-v2-market";
 import exampleMarketList from "./market-list.example.json";
@@ -55,7 +56,7 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
   const [clock, setClock] = useState(Date.now());
   const [market, setMarket] = useState<V01Market>(); const [chartState, setChartState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const marketRevision = useRef(0);
-  const [markets, setMarkets] = useState<V2MarketSpec[]>([]); const [chartMarket, setChartMarket] = useState("local"); const [listError, setListError] = useState("");
+  const [markets, setMarkets] = useState<V2MarketSpec[]>([]); const [chartMarket, setChartMarket] = useState("local"); const [listError, setListError] = useState(""); const [bridgeOpen, setBridgeOpen] = useState(false);
   const revision = useRef(0); const running = useRef(false); const connecting = useRef(false); const accountRef = useRef("");
   const runtime = useRef<ReturnType<typeof createV01Runtime> | undefined>(undefined); const provider = useRef<JsonRpcProvider | undefined>(undefined);
   const currentProfile = useRef<VerifiedV01Profile | undefined>(undefined);
@@ -304,8 +305,9 @@ export default function V01App({ configuration = REVIEWED_V01_CONFIGURATION }: {
       <section className="v01-intro"><h1 className="v01-sr">RealDEX 交換</h1>
         <details><summary>この版について</summary><p>検証専用のAMBRとJADEを、固定した1つのプールで交換します。本番資産向けサービスではありません。</p><p>WindowsのChrome＋MetaMask拡張、通常のEOAが今回の検証対象です。未監査のソフトウェアです。</p><p className="v01-help">初版の対応範囲</p><ul><li>対象: Base Sepolia / AMBR ⇄ JADE / 各18 decimals</li><li>接続: 明示的に選択したMetaMask候補のみ</li><li>対象外: 他チェーン、他ウォレット、任意トークン、ブリッジ、流動性操作、マルチホップ</li><li>トークンの価値や価格は保証しません。検証トークンは誰でもmintできる試験用コードです。</li></ul></details></section>
       <V01PriceChart market={market} state={chartState} onRefresh={() => void loadMarket()} canRefresh={chartMarket !== "local" || (!!configuration && !!rpcA.trim() && !!rpcB.trim())}
-        tabs={chartTabs} selected={chartMarket} onSelect={selectChartMarket} onLoadList={loadMarketList} onLoadExample={markets.length ? undefined : () => adoptMarketList(exampleMarketList)} listError={listError} />
+        tabs={chartTabs} selected={chartMarket} onSelect={selectChartMarket} onLoadList={loadMarketList} onLoadExample={markets.length ? undefined : () => adoptMarketList(exampleMarketList)} listError={listError} bridgeOpen={bridgeOpen} onBridge={() => setBridgeOpen(open => !open)} />
       <div className="v01-workspace">
+        {bridgeOpen && <V01BridgePanel wallet={wallets.selection === "explicit" ? wallets.selected?.provider : undefined} />}
         {externalMarket && <V01VenuePanel key={externalMarket.id} market={externalMarket} markets={markets} wallet={wallets.selection === "explicit" ? wallets.selected?.provider : undefined} />}
         <section className={`v01-card v01-step${fresh ? " v01-done" : ""}`} aria-labelledby="verify-title"><h2 id="verify-title"><span className="v01-num" aria-hidden="true">{fresh ? "✓" : "1"}</span>固定対象を検証</h2>
           {!configuration && <p className="v01-warning" role="status">承認済みの配置記録が未設定です。現在は接続・承認・交換を開始できません。実測前のアドレスは使用しません。</p>}

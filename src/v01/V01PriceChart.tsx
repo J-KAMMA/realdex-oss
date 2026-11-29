@@ -24,7 +24,7 @@ function ticks(min: number, max: number, count: number): number[] {
 export type ChartMarketTab = { id: string; label: string; base: string; quote: string; sub: string; readOnly: boolean };
 
 export function V01PriceChart(props: { market?: V01Market; state: "idle" | "loading" | "ready" | "error"; onRefresh: () => void; canRefresh: boolean;
-  tabs: ChartMarketTab[]; selected: string; onSelect: (id: string) => void; onLoadList: () => void; onLoadExample?: () => void; listError?: string }) {
+  tabs: ChartMarketTab[]; selected: string; onSelect: (id: string) => void; onLoadList: () => void; onLoadExample?: () => void; listError?: string; bridgeOpen?: boolean; onBridge?: () => void }) {
   const { market, state } = props;
   const tab = props.tabs.find(t => t.id === props.selected) ?? props.tabs[0];
   const [interval, setInterval_] = useState(900);
@@ -65,6 +65,7 @@ export function V01PriceChart(props: { market?: V01Market; state: "idle" | "load
   return <section className="v01-chart" aria-label={`${tab.base}/${tab.quote} 価格チャート`}>
     {props.tabs.length > 0 && <div className="v01-markets" role="tablist" aria-label="市場">{props.tabs.map(t =>
       <button key={t.id} type="button" role="tab" aria-selected={t.id === tab.id} title={t.label} onClick={() => props.onSelect(t.id)}>{t.base}/{t.quote}<small> {t.sub}{t.readOnly ? " · 表示のみ" : ""}</small></button>)}
+      {props.onBridge && <button type="button" className="v01-addlist" aria-pressed={!!props.bridgeOpen} title="USDC をチェーン間で移す（Circle CCTP）" onClick={props.onBridge}>⇆ ブリッジ</button>}
       <button type="button" className="v01-addlist" title="市場の一覧（JSON）を読み込む" aria-label="市場の一覧を読み込む" onClick={props.onLoadList}>＋</button>
       {props.onLoadExample && <button type="button" className="v01-addlist" title="同梱の例（Base の Uniswap V2）を読み込む" onClick={props.onLoadExample}>例</button>}
       {props.listError && <span className="v01-down" role="alert">{props.listError}</span>}</div>}

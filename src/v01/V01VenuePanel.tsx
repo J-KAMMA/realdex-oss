@@ -7,7 +7,7 @@ import { readV2Journal, recordV2Sent, refreshV2Entry, updateV2Journal, type V2Jo
 
 // Swap panel for an existing Uniswap V2-style pool from the user's own market list.
 // Quotes compare every listed venue of the same pair on the same chain. Signing is
-// possible only on the chains in V2_EXECUTION_CHAIN_IDS (Base Sepolia, Base, Arbitrum One);
+// possible only on the chains in V2_EXECUTION_CHAIN_IDS;
 // until the owner's legal review. Every step re-proves the venue on two RPC hosts.
 
 type Eip1193 = { request(args: { method: string; params?: unknown[] }): Promise<unknown> };
