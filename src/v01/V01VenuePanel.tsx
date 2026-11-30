@@ -1,7 +1,15 @@
 import { useState } from "react";
 import { Interface, formatUnits, parseUnits } from "ethers";
 import type { V2MarketSpec } from "./uniswap-v2-market";
-import { V2_EXECUTION_CHAIN_IDS, bestV2Route, buildV2RoutePlan, liveV2Readers, readV2PairState, revalidateV2RoutePlan, type V2RouteQuote, type V2RoutePlan } from "./v2-route";
+import { V2_EXECUTION_CHAIN_IDS, buildV2RoutePlan, liveV2Readers, revalidateV2RoutePlan, type V2RoutePlan } from "./v2-route";
+import { bestRoute, buildV3SwapPlan, parseV3Venues, revalidateV3SwapPlan, type UnifiedRoute, type V3SwapPlan } from "./v3-route";
+import v3VenuesExample from "./v3-venues.example.json";
+
+const V3_VENUES = parseV3Venues(v3VenuesExample);
+type Plan = (V2RoutePlan & { kind: "v2" }) | (V3SwapPlan & { kind: "v3" });
+const planRpcs = (p: Plan) => p.kind === "v2" ? p.route.legs[0].rpcs : p.route.rpcs;
+const planFees = (p: Plan) => p.kind === "v2" ? p.route.legs.map(l => l.feeBps / 100 + "%") : p.route.fees.map(f => f / 10000 + "%");
+const revalidate = (p: Plan, readers: ReturnType<typeof liveV2Readers>) => p.kind === "v2" ? revalidateV2RoutePlan(p, readers) : revalidateV3SwapPlan(p, readers, Math.floor(Date.now() / 1000));
 import { rpc } from "./price-history";
 import { readV2Journal, recordV2Sent, refreshV2Entry, updateV2Journal, type V2JournalEntry } from "./v2-journal";
 
@@ -29,9 +37,9 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
   const [sellBase, setSellBase] = useState(true);
   const [amount, setAmount] = useState("");
   const [slippage, setSlippage] = useState("0.50");
-  const [quotes, setQuotes] = useState<V2RouteQuote[]>();
+  const [quotes, setQuotes] = useState<UnifiedRoute[]>();
   const [venue, setVenue] = useState("");
-  const [plan, setPlan] = useState<V2RoutePlan>();
+  const [plan, setPlan] = useState<Plan>();
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -43,7 +51,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
   const venues = props.markets.filter(m => m.chainId === market.chainId);
   const symbolOf = (address: string) => { const a = address.toLowerCase(); for (const m of props.markets) { if (m.base.address === a) return m.base.symbol; if (m.quote.address === a) return m.quote.symbol; } return address.slice(0, 6); };
   const venueOf = (id: string) => (venues.find(m => m.id === id)?.label.split(" · ")[1] ?? id).replace(" V2", "");
-  const routeLabel = (q: V2RouteQuote) => venueOf(q.legs[0]) + (q.hops === 2 ? " · " + q.path.map(symbolOf).join("→") : "");
+  const routeLabel = (q: UnifiedRoute) => q.kind === "v2" ? venueOf(q.planner.marketIds[0]) + " V2" + (q.hops === 2 ? " · " + q.quote.path.map(symbolOf).join("→") : "") : (V3_VENUES.find(v => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " " + q.planner.fees.map(f => f / 10000 + "%").join("/") + (q.hops === 2 ? " · " + q.planner.path.map(symbolOf).join("→") : "");
   const reset = () => { setQuotes(undefined); setPlan(undefined); setStatus(""); setError(""); };
   const step = async (work: () => Promise<void>) => {
     if (busy) return; setBusy(true); setError("");
@@ -54,18 +62,27 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
     setPlan(undefined);
     const amountIn = parseUnits(amount.trim() || "0", tokenIn.decimals);
     const readers = liveV2Readers();
-    const list = await bestV2Route(venues, tokenIn.address, tokenOut.address, amountIn, async m => readV2PairState(m, readers), market.chainId);
+    const list = await bestRoute(venues, V3_VENUES, tokenIn.address, tokenOut.address, amountIn, readers, market.chainId);
     if (!list.length) throw new Error("V2_NO_LIQUIDITY");
     setQuotes(list); setVenue(list.find(q => q.best)?.id ?? list[0].id);
   });
 
   const prepare = () => step(async () => {
     const chosen = quotes?.find(q => q.id === venue);
-    const legs = chosen?.legs.map(id => venues.find(m => m.id === id)!);
-    if (!chosen || !legs || legs.some(l => !l) || !props.wallet) throw new Error("V2_WALLET_REQUIRED");
+    if (!chosen || !props.wallet) throw new Error("V2_WALLET_REQUIRED");
     const [account] = await props.wallet.request({ method: "eth_requestAccounts" }) as string[];
     const slippageBps = Math.round(Number(slippage) * 100);
-    const next = await buildV2RoutePlan({ legs, tokenIn: tokenIn.address, amountIn: parseUnits(amount.trim(), tokenIn.decimals), slippageBps, recipient: account, nowSeconds: Math.floor(Date.now() / 1000), readers: liveV2Readers() });
+    const common = { amountIn: parseUnits(amount.trim(), tokenIn.decimals), slippageBps, recipient: account, nowSeconds: Math.floor(Date.now() / 1000), readers: liveV2Readers() };
+    let next: Plan;
+    if (chosen.planner.kind === "v2") {
+      const legs = chosen.planner.marketIds.map(id => venues.find(m => m.id === id));
+      if (legs.some(l => !l)) throw new Error("V2_ROUTE_INVALID");
+      next = { ...(await buildV2RoutePlan({ ...common, legs: legs as V2MarketSpec[], tokenIn: tokenIn.address })), kind: "v2" };
+    } else {
+      const v3 = V3_VENUES.find(v => v.id === (chosen.planner as { venueId: string }).venueId);
+      if (!v3) throw new Error("V3_ROUTE_INVALID");
+      next = { ...(await buildV3SwapPlan({ ...common, venue: v3, path: chosen.planner.path, fees: chosen.planner.fees })), kind: "v3" };
+    }
     setPlan(next); setStatus("");
   });
 
@@ -78,14 +95,14 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
     const [from] = await wallet.request({ method: "eth_requestAccounts" }) as string[];
     if (from.toLowerCase() !== plan.route.recipient) throw new Error("V2_ACCOUNT_CHANGED");
     const readers = liveV2Readers();
-    await revalidateV2RoutePlan(plan, readers);
-    const rpcs = plan.route.legs[0].rpcs;
+    await revalidate(plan, readers);
+    const rpcs = planRpcs(plan);
     const head = await readers.head(rpcs);
     const allowance = BigInt(await readers.call(rpcs, plan.approval.token, ERC20.encodeFunctionData("allowance", [from, plan.approval.spender]), head));
     // Recorded before any wallet request, so a reload cannot lose a sent transaction.
     const entryId = plan.quoteFingerprint.slice(2, 18) + "-" + Date.now().toString(36);
     const needsApproval = allowance < plan.approval.amount;
-    if (!recordV2Sent({ id: entryId, createdAt: Date.now(), chainId: plan.chainId, rpcs: [...rpcs], marketIds: plan.route.legs.map(l => l.marketId), path: [...plan.route.path],
+    if (!recordV2Sent({ id: entryId, createdAt: Date.now(), chainId: plan.chainId, rpcs: [...rpcs], marketIds: plan.kind === "v2" ? plan.route.legs.map(l => l.marketId) : [plan.route.venueId], path: [...plan.route.path],
       amountIn: plan.route.amountIn.toString(), amountOutMin: plan.amountOutMin.toString(), expectedOut: plan.expectedOut.toString(), status: needsApproval ? "approving" : "swapping" })) throw new Error("V2_JOURNAL_NOT_SAVED");
     reloadJournal();
     if (needsApproval) {
@@ -95,7 +112,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
       setStatus("① 承認の取り込み待ち " + short(approveHash));
       if (await waitForReceipt(rpcs, approveHash) !== "success") { updateV2Journal(entryId, { status: "failed" }); reloadJournal(); throw new Error("V2_APPROVAL_FAILED"); }
       updateV2Journal(entryId, { status: "approval-confirmed" }); updateV2Journal(entryId, { status: "swapping" });
-      await revalidateV2RoutePlan(plan, readers);
+      await revalidate(plan, readers);
     }
     setStatus("② 交換をウォレットで確認してください");
     const swapHash = await wallet.request({ method: "eth_sendTransaction", params: [{ from, to: plan.swap.to, data: plan.swap.data, value: "0x0" }] }) as string;
@@ -122,8 +139,8 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
     {quotes && <table className="v01-venues"><thead><tr><th></th><th>プール</th><th>受取</th><th>影響</th></tr></thead><tbody>
       {quotes.map(q => <tr key={q.id} className={q.best ? "v01-best" : ""}>
         <td><input type="radio" name="venue" aria-label={routeLabel(q)} checked={venue === q.id} disabled={busy} onChange={() => { setVenue(q.id); setPlan(undefined); }} /></td>
-        <td title={q.legs.join(" → ")}>{q.best ? "★ " : ""}{routeLabel(q)}</td>
-        <td>{fmt(q.amountOut, tokenOut.decimals)}</td><td>{(q.priceImpactBps / 100).toFixed(2)}%</td></tr>)}
+        <td title={q.label}>{q.best ? "★ " : ""}{routeLabel(q)}</td>
+        <td>{fmt(q.amountOut, tokenOut.decimals)}</td><td>{q.priceImpactBps == null ? "—" : (q.priceImpactBps / 100).toFixed(2) + "%"}</td></tr>)}
     </tbody></table>}
     {quotes && executable && <button type="button" disabled={busy || !venue || !props.wallet} onClick={prepare}>{props.wallet ? "この内容で準備" : "ウォレットを選んでください"}</button>}
     {plan && <div className="v01-review"><dl>
@@ -133,7 +150,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
       <dt>承認</dt><dd>今回の {fmt(plan.approval.amount, tokenIn.decimals)} {tokenIn.symbol} のみ</dd>
       <dt>交換先</dt><dd>{plan.swap.to}</dd>
       <dt>経路</dt><dd>{plan.route.path.map(symbolOf).join(" → ")}</dd>
-      <dt>手数料</dt><dd>{plan.route.legs.map(l => l.feeBps / 100 + "%").join(" + ")} · プールの流動性提供者へ。RealDEX の取り分はありません</dd>
+      <dt>手数料</dt><dd>{planFees(plan).join(" + ")} · プールの流動性提供者へ。RealDEX の取り分はありません</dd>
       <dt>期限</dt><dd>{new Date(plan.deadline * 1000).toLocaleTimeString()}</dd>
     </dl>
       {plan.chainId !== 84532 && <p className="v01-lock">⚠ 本番チェーンの実際の資産です。未監査のソフトです。失っても困らない額で使ってください。</p>}

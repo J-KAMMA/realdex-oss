@@ -10,7 +10,7 @@ import { rpc } from "./price-history";
 
 type Eip1193 = { request(args: { method: string; params?: unknown[] }): Promise<unknown> };
 const ERC20 = new Interface(["function allowance(address owner, address spender) view returns (uint256)"]);
-const NAMES: Record<number, string> = { 8453: "Base", 42161: "Arbitrum", 84532: "Base Sepolia", 421614: "Arbitrum Sepolia" };
+const NAMES: Record<number, string> = { 1: "Ethereum", 10: "Optimism", 130: "Unichain", 137: "Polygon", 143: "Monad", 146: "Sonic", 480: "World Chain", 999: "HyperEVM", 1329: "Sei", 8453: "Base", 42161: "Arbitrum", 43114: "Avalanche", 59144: "Linea", 84532: "Base Sepolia", 421614: "Arbitrum Sepolia" };
 const JOURNAL_KEY = "realdex.cctp-journal.v1";
 const short = (v: string) => v.slice(0, 6) + "…" + v.slice(-4);
 
