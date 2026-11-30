@@ -1,0 +1,165 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { AbiCoder, Interface, SigningKey, Wallet, hexlify, id, keccak256, randomBytes } from "ethers";
+import { CCTP_V2_CHAINS, encodeCctpV2Message, parseCctpV2Message, type CctpFees } from "./cctp-v2";
+import { advanceCrosschainState, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, newCrosschainState, nextCrosschainStep, planCrosschain, usdcMintedFromLogs, type StepCall } from "./crosschain";
+import marketExample from "./market-list.example.json";
+import { parseMarketList } from "./uniswap-v2-market";
+import type { V2Readers } from "./v2-route";
+import { parseV3Venues } from "./v3-route";
+import venuesExample from "./v3-venues.example.json";
+
+// Swap + bridge + swap, end to end, on two local anvil forks of Base and Arbitrum One mainnet:
+// WETH on Base -> (best V2/V3 route) USDC -> CCTP V2 burn -> mint on Arbitrum (Circle played by a
+// throwaway attester that the forked MessageTransmitterV2's own attester manager enables) ->
+// (best route) WETH on Arbitrum. Nothing reaches a public network: the forks only read state, and
+// every key is created at run time.
+//
+//   REALDEX_ANVIL=/path/to/anvil node node_modules/vitest/vitest.mjs run --config vitest.crosschain-fork.config.ts
+const ANVIL = process.env.REALDEX_ANVIL ?? "anvil";
+const BASE = CCTP_V2_CHAINS[8453], ARB = CCTP_V2_CHAINS[42161];
+const BASE_FORK = process.env.REALDEX_CROSSCHAIN_BASE_FORK_URL ?? "https://mainnet.base.org";
+const ARB_FORK = process.env.REALDEX_CROSSCHAIN_ARB_FORK_URL ?? "https://arb1.arbitrum.io/rpc";
+const PORT = 21545 + Math.floor(Math.random() * 400) * 2;
+const WETH_BASE = "0x4200000000000000000000000000000000000006", WETH_ARB = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1";
+
+const ERC20 = new Interface(["function approve(address,uint256) returns (bool)", "function allowance(address,address) view returns (uint256)", "function balanceOf(address) view returns (uint256)", "function deposit() payable"]);
+const MT = new Interface(["function attesterManager() view returns (address)", "function enableAttester(address)", "function setSignatureThreshold(uint256)"]);
+const MESSAGE_SENT = id("MessageSent(bytes)");
+
+type Log = { address: string; topics: string[]; data: string };
+type Node = { call: (method: string, params?: unknown[]) => Promise<any>; send: (from: string, call: StepCall) => Promise<{ status: string; logs: Log[] }>; view: (to: string, data: string) => Promise<bigint>; process?: ChildProcess };
+let nextId = 0;
+function node(url: string): Node {
+  const call = async (method: string, params: unknown[] = []): Promise<any> => {
+    const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method, params }) });
+    const body = await response.json() as { result?: unknown; error?: { message: string } };
+    if (body.error) throw new Error(body.error.message);
+    return body.result;
+  };
+  const send = async (from: string, c: StepCall) => {
+    const hash = await call("eth_sendTransaction", [{ from, to: c.to, data: c.data, value: "0x" + c.value.toString(16) }]);
+    for (let i = 0; i < 100; i++) { const receipt = await call("eth_getTransactionReceipt", [hash]); if (receipt) return receipt; await new Promise(r => setTimeout(r, 200)); }
+    throw new Error("receipt not found: " + hash);
+  };
+  return { call, send, view: async (to, data) => BigInt(await call("eth_call", [{ to, data }, "latest"])) };
+}
+const base = node(`http://127.0.0.1:${PORT}`), arb = node(`http://127.0.0.1:${PORT + 1}`);
+
+const v2Markets = parseMarketList(marketExample).filter(m => m.chainId === 8453 || m.chainId === 42161);
+const v3Venues = parseV3Venues(venuesExample).filter(v => v.chainId === 8453 || v.chainId === 42161);
+// One local fork answers for every host the lists name for its chain, which is the point of a fork test.
+const hosts = new Map<string, Node>();
+for (const [chainId, n] of [[8453, base], [42161, arb]] as const) {
+  for (const list of [CCTP_V2_CHAINS[chainId].rpcs, ...v2Markets.filter(m => m.chainId === chainId).map(m => m.rpcs), ...v3Venues.filter(v => v.chainId === chainId).map(v => v.rpcs)]) for (const h of list) hosts.set(h, n);
+}
+const forkOf = (rpcs: readonly string[]) => { const n = hosts.get(rpcs[0]); if (!n) throw new Error("unexpected host " + rpcs[0]); return n; };
+const readers: V2Readers = {
+  chainId: async rpcs => Number(BigInt(await forkOf(rpcs).call("eth_chainId"))),
+  head: async rpcs => Number(BigInt(await forkOf(rpcs).call("eth_blockNumber"))),
+  call: async (rpcs, to, data, block) => String(await forkOf(rpcs).call("eth_call", [{ to, data }, "0x" + block.toString(16)])).toLowerCase(),
+};
+const chainTime = async (n: Node) => Number(BigInt((await n.call("eth_getBlockByNumber", ["latest", false])).timestamp));
+
+async function startAnvil(forkUrl: string, port: number, chainId: number): Promise<ChildProcess> {
+  const child = spawn(ANVIL, ["--fork-url", forkUrl, "--port", String(port), "--chain-id", String(chainId), "--retries", "8", "--timeout", "60000", "--silent"], { stdio: "ignore" });
+  const n = node(`http://127.0.0.1:${port}`);
+  for (let i = 0; i < 200; i++) { try { await n.call("eth_blockNumber"); return child; } catch { await new Promise(r => setTimeout(r, 300)); } }
+  child.kill("SIGTERM");
+  throw new Error("anvil did not start on " + port);
+}
+
+const attester = Wallet.createRandom();
+const noCall = (to: string, data: string): StepCall => ({ to, data, value: 0n });
+
+describe("swap + CCTP bridge + swap, Base WETH to Arbitrum WETH, on mainnet forks", () => {
+  let account = "";
+  beforeAll(async () => {
+    const [b, a] = await Promise.all([startAnvil(BASE_FORK, PORT, 8453), startAnvil(ARB_FORK, PORT + 1, 42161)]);
+    base.process = b; arb.process = a;
+    account = (await base.call("eth_accounts") as string[])[0];
+    expect((await arb.call("eth_accounts") as string[])[0]).toBe(account);
+    // Arbitrum: enable the throwaway attester and lower the threshold to one signature.
+    const manager = "0x" + (await arb.call("eth_call", [{ to: ARB.messageTransmitter, data: MT.encodeFunctionData("attesterManager") }, "latest"]) as string).slice(26);
+    await arb.call("anvil_setBalance", [manager, "0x" + (10n ** 18n).toString(16)]);
+    await arb.call("anvil_impersonateAccount", [manager]);
+    expect((await arb.send(manager, noCall(ARB.messageTransmitter, MT.encodeFunctionData("enableAttester", [attester.address])))).status).toBe("0x1");
+    expect((await arb.send(manager, noCall(ARB.messageTransmitter, MT.encodeFunctionData("setSignatureThreshold", [1])))).status).toBe("0x1");
+  }, 180_000);
+  afterAll(() => { base.process?.kill("SIGTERM"); arb.process?.kill("SIGTERM"); });
+
+  it("plans, executes every step, and the recipient receives exactly the destination step's expectedOut with no allowance left", async () => {
+    const recipient = Wallet.createRandom().address;
+    const amountIn = 10n ** 17n; // 0.1 WETH
+    expect((await base.send(account, { to: WETH_BASE, data: ERC20.encodeFunctionData("deposit"), value: 2n * amountIn })).status).toBe("0x1");
+    const balance = (n: Node, token: string, who: string) => n.view(token, ERC20.encodeFunctionData("balanceOf", [who]));
+    const allowance = (n: Node, token: string, spender: string) => n.view(token, ERC20.encodeFunctionData("allowance", [account, spender]));
+
+    // A fixed fee table, so the test does not depend on what Circle publishes today.
+    const fees: CctpFees = { sourceDomain: BASE.domain, destinationDomain: ARB.domain, readAt: Math.floor(Date.now() / 1000), milliBps: { fast: 1300n, standard: 0n } };
+    const plan = await planCrosschain({
+      from: { chainId: 8453, token: WETH_BASE, amount: amountIn }, to: { chainId: 42161, token: WETH_ARB }, recipient, account,
+      v2Markets, v3Venues, readers, fees, gasPrices: { 8453: 10_000_000n, 42161: 10_000_000n }, nowSeconds: await chainTime(base),
+    });
+    expect(plan.rejections).toEqual([]);
+    const chosen = plan.candidates.find(c => c.speed === "fast")!;
+    expect(chosen.steps.map(s => s.kind)).toEqual(["source-swap", "burn", "attestation", "mint", "destination-swap"]);
+    expect(chosen.gasNotPriced).toBe(false);
+    let state = newCrosschainState(plan, chosen, Math.floor(Date.now() / 1000));
+    const h = (receiptSeed: number) => "0x" + receiptSeed.toString(16).padStart(64, "0");
+
+    // 1. WETH -> USDC on Base, into the user's own account.
+    const usdcBefore = await balance(base, BASE.usdc, account);
+    const swap = await buildSourceSwapStep({ chainId: 8453, tokenIn: WETH_BASE, amountIn, account, slippageBps: plan.request.slippageBps, nowSeconds: await chainTime(base), readers, v2Markets, v3Venues, route: chosen.sourceRoute! });
+    expect(swap.expectedOut).toBe(chosen.stages.sourceSwap!.expectedOut);
+    expect((await base.send(account, swap.approval!)).status).toBe("0x1");
+    expect((await base.send(account, swap.calls[0])).status).toBe("0x1");
+    const usdcGot = await balance(base, BASE.usdc, account) - usdcBefore;
+    expect(usdcGot).toBe(swap.expectedOut);
+    expect(await allowance(base, WETH_BASE, swap.approval!.spender)).toBe(0n);
+    state = advanceCrosschainState(state, 0, { status: "confirmed", txHash: h(1), amountIn, amountOut: usdcGot });
+
+    // 2. Burn exactly what arrived.
+    const burn = await buildBurnStep({ from: BASE, to: ARB, amount: usdcGot, account, mintRecipient: account, speed: "fast", fees, readers });
+    expect((await base.send(account, burn.approval!)).status).toBe("0x1");
+    const burnReceipt = await base.send(account, burn.calls[0]);
+    expect(burnReceipt.status).toBe("0x1");
+    expect(await allowance(base, BASE.usdc, BASE.tokenMessenger)).toBe(0n);
+    expect(await balance(base, BASE.usdc, account)).toBe(usdcBefore);
+    state = advanceCrosschainState(state, 1, { status: "confirmed", txHash: h(2), amountIn: usdcGot, amountOut: burn.expectedOut });
+    const sent = burnReceipt.logs.filter(l => l.topics[0] === MESSAGE_SENT && l.address.toLowerCase() === BASE.messageTransmitter.toLowerCase());
+    expect(sent).toHaveLength(1);
+    const [message] = AbiCoder.defaultAbiCoder().decode(["bytes"], sent[0].data) as unknown as [string];
+
+    // 3. Circle's part, played by the throwaway attester: the fee taken is the published one.
+    const feeExecuted = chosen.fees.circleExpected;
+    const parsed = parseCctpV2Message(message);
+    const filled = encodeCctpV2Message({ ...parsed, nonce: hexlify(randomBytes(32)), finalityThresholdExecuted: 1000, body: { ...parsed.body, feeExecuted } });
+    const attestation = new SigningKey(attester.privateKey).sign(keccak256(filled)).serialized;
+    state = advanceCrosschainState(state, 2, { status: "confirmed", attestation: { message: filled, attestation, eventNonce: "" }, amountOut: usdcGot });
+    const mint = await buildMintStep({ to: ARB, burnPlan: burn.plan, attested: { message: filled, attestation }, readers });
+    const mintReceipt = await arb.send(account, mint.calls[0]);
+    expect(mintReceipt.status).toBe("0x1");
+    const minted = usdcMintedFromLogs(mintReceipt.logs, ARB.usdc, account);
+    expect(minted).toBe(mint.expectedOut);
+    expect(minted).toBe(usdcGot - feeExecuted);
+    expect(await balance(arb, ARB.usdc, account)).toBe(minted);
+    state = advanceCrosschainState(state, 3, { status: "confirmed", txHash: h(3), amountIn: usdcGot, amountOut: minted });
+
+    // 4. USDC -> WETH on Arbitrum, quoted again on the ACTUAL minted amount, delivered to the recipient.
+    expect(nextCrosschainStep(state)!.step.kind).toBe("destination-swap");
+    const dest = await buildDestinationSwapStep({ chainId: 42161, tokenOut: WETH_ARB, mintedAmount: minted, recipient, slippageBps: plan.request.slippageBps, nowSeconds: await chainTime(arb), readers, v2Markets, v3Venues, route: chosen.destinationRoute! });
+    expect(dest.minOut).toBeLessThan(dest.expectedOut);
+    expect(await balance(arb, WETH_ARB, recipient)).toBe(0n);
+    expect((await arb.send(account, dest.approval!)).status).toBe("0x1");
+    expect((await arb.send(account, dest.calls[0])).status).toBe("0x1");
+    const received = await balance(arb, WETH_ARB, recipient);
+    expect(received).toBe(dest.expectedOut);
+    expect(received >= dest.minOut).toBe(true);
+    expect(received).toBe(chosen.expectedOut); // nothing moved between planning and execution: the plan was exact
+    expect(await balance(arb, ARB.usdc, account)).toBe(0n);
+    expect(await allowance(arb, ARB.usdc, dest.approval!.spender)).toBe(0n);
+    state = advanceCrosschainState(state, 4, { status: "confirmed", txHash: h(4), amountIn: minted, amountOut: received });
+    expect(nextCrosschainStep(state)).toBeNull();
+  }, 300_000);
+});

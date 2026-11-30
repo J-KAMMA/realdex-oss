@@ -17,7 +17,7 @@ export default defineConfig({
     // One file by name, not a *.live.test.ts pattern: read-pool-tiers.live.test.ts
     // also calls itself live but runs against a local pinned Anvil, and a pattern
     // would silently drop that coverage.
-    exclude: [...configDefaults.exclude, "src/release/v01-public-verification.test.ts", "src/v01/v2-route.fork.test.ts", "src/v01/cctp-v2.fork.test.ts"],
+    exclude: [...configDefaults.exclude, "src/release/v01-public-verification.test.ts", "src/v01/v2-route.fork.test.ts", "src/v01/cctp-v2.fork.test.ts", "src/v01/crosschain.fork.test.ts"],
     environment: "node",
     // Bound simultaneous Hardhat/crypto/jsdom workers on shared development PCs.
     // Keep real parallel execution without changing assertions or test timeouts.

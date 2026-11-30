@@ -99,16 +99,20 @@ test('The file excluded from the offline suite is the file the live config inclu
  const forkFile='src/v01/v2-route.fork.test.ts';
  const cctpFile='src/v01/cctp-v2.fork.test.ts';
  const cctp=fs.readFileSync(new URL('../../vitest.cctp-fork.config.ts',import.meta.url),'utf8');
- assert.ok(offline.includes(`exclude: [...configDefaults.exclude, "${file}", "${forkFile}", "${cctpFile}"]`),'the offline suite must exclude exactly those files, and keep vitest\'s own defaults');
+ const xchainFile='src/v01/crosschain.fork.test.ts';
+ const xchain=fs.readFileSync(new URL('../../vitest.crosschain-fork.config.ts',import.meta.url),'utf8');
+ assert.ok(offline.includes(`exclude: [...configDefaults.exclude, "${file}", "${forkFile}", "${cctpFile}", "${xchainFile}"]`),'the offline suite must exclude exactly those files, and keep vitest\'s own defaults');
  assert.ok(live.includes(`include: ["${file}"]`),'the live config must include exactly that file');
  assert.ok(fork.includes(`include: ["${forkFile}"]`),'the fork config must include exactly the fork test');
  assert.ok(cctp.includes(`include: ["${cctpFile}"]`),'the CCTP fork config must include exactly the CCTP fork test');
+ assert.ok(xchain.includes(`include: ["${xchainFile}"]`),'the crosschain fork config must include exactly the crosschain fork test');
  // Every excluded file is included by exactly one of the other configs: none runs nowhere, none runs twice.
- for(const excluded of [file,forkFile,cctpFile])assert.equal([live,fork,cctp].filter(config=>config.includes(`"${excluded}"`)).length,1,`${excluded} must be included by exactly one other config`);
+ for(const excluded of [file,forkFile,cctpFile,xchainFile])assert.equal([live,fork,cctp,xchain].filter(config=>config.includes(`"${excluded}"`)).length,1,`${excluded} must be included by exactly one other config`);
  // The key, not the word: the comment above it says "excluded" several times.
  assert.ok(!/^\s*exclude\s*:/m.test(live),'the live config must not exclude the only file it runs');
  assert.ok(!/^\s*exclude\s*:/m.test(fork),'the fork config must not exclude the only file it runs');
  assert.ok(!/^\s*exclude\s*:/m.test(cctp),'the CCTP fork config must not exclude the only file it runs');
+ assert.ok(!/^\s*exclude\s*:/m.test(xchain),'the crosschain fork config must not exclude the only file it runs');
 });
 test('Source package bytes and their pinned snapshot hash must agree',()=>{
  const f=fixture();f.options.readSource=()=>Buffer.from(f.packageBytes+'changed');assert.throws(f.evaluate,/CI_SOURCE_MANIFEST/);
