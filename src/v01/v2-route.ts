@@ -6,9 +6,10 @@ import type { V2MarketSpec } from "./uniswap-v2-market";
 // approves anything: it only reads (agreed across every listed host) and builds a plan
 // that the caller must still show to the user and have signed locally.
 // Chains where signing is enabled: Base Sepolia, Base, Arbitrum One, Ethereum, Polygon PoS, BNB
-// Chain and Avalanche C-Chain (owner decision 2026-11-28, "anything to work"). A constant, not a
-// setting; every other chain is refused before any read.
-export const V2_EXECUTION_CHAIN_IDS: readonly number[] = Object.freeze([84532, 8453, 42161, 1, 137, 56, 43114]);
+// Chain and Avalanche C-Chain (owner decision 2026-11-28, "anything to work"), plus Optimism
+// (owner decision 2026-11-30, "cover more"). A constant, not a setting; every other chain is
+// refused before any read. The V3 planner uses this same list.
+export const V2_EXECUTION_CHAIN_IDS: readonly number[] = Object.freeze([84532, 8453, 42161, 1, 137, 56, 43114, 10]);
 export const V2_DEADLINE_SECONDS = 300;
 export const V2_MAX_SLIPPAGE_BPS = 500;
 const CONFIRMATIONS = 2;

@@ -106,7 +106,7 @@ describe("buildV2SwapPlan", () => {
     const { readers, s } = chain(ethereum);
     await expect(buildV2SwapPlan({ market: ethereum, tokenIn: univ2.base.address, amountIn: 1n, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers })).rejects.toThrow("V2_EXECUTION_MAINNET_LOCKED");
     expect(s.calls).toBe(0);
-    expect(V2_EXECUTION_CHAIN_IDS).toEqual([84532, 8453, 42161, 1, 137, 56, 43114]);
+    expect(V2_EXECUTION_CHAIN_IDS).toEqual([84532, 8453, 42161, 1, 137, 56, 43114, 10]);
     expect(Object.isFrozen(V2_EXECUTION_CHAIN_IDS)).toBe(true);
     expect(() => (V2_EXECUTION_CHAIN_IDS as number[]).push(250)).toThrow();
   });
