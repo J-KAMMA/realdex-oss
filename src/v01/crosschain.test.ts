@@ -230,8 +230,8 @@ describe("refusals carry a reason code", () => {
   });
   it("refuses chains outside the CCTP table, and swaps on chains outside V2_EXECUTION_CHAIN_IDS", async () => {
     expect((await planCrosschain(base({ to: { chainId: 5555, token: WETH_ARB } }))).rejections[0].code).toBe("CROSSCHAIN_BRIDGE_UNSUPPORTED");
-    // Unichain (130) is a CCTP chain but swaps there are not enabled.
-    expect((await planCrosschain(base({ from: { chainId: 130, token: WETH_BASE, amount: E18 } }))).rejections[0].code).toBe("CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED");
+    // Sonic (146) is a CCTP chain but swaps there are not enabled.
+    expect((await planCrosschain(base({ from: { chainId: 146, token: WETH_BASE, amount: E18 } }))).rejections[0].code).toBe("CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED");
   });
   it("fails closed when the hosts disagree about chain identity", async () => {
     const plan = await planCrosschain(base({ readers: readersFor({ chainIdFails: true }) }));
