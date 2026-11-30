@@ -2,7 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AbiCoder, Interface, SigningKey, Wallet, hexlify, id, keccak256, randomBytes } from "ethers";
 import { CCTP_V2_CHAINS, encodeCctpV2Message, parseCctpV2Message, type CctpFees } from "./cctp-v2";
-import { advanceCrosschainState, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, newCrosschainState, nextCrosschainStep, planCrosschain, usdcMintedFromLogs, type StepCall } from "./crosschain";
+import { runCrosschain, type CrosschainWallet, type RunnerReaders } from "./crosschain-runner";
+import { advanceCrosschainState, parseCrosschainState, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, newCrosschainState, nextCrosschainStep, planCrosschain, usdcMintedFromLogs, type StepCall } from "./crosschain";
 import marketExample from "./market-list.example.json";
 import { parseMarketList } from "./uniswap-v2-market";
 import type { V2Readers } from "./v2-route";
@@ -161,5 +162,60 @@ describe("swap + CCTP bridge + swap, Base WETH to Arbitrum WETH, on mainnet fork
     expect(await allowance(arb, ARB.usdc, dest.approval!.spender)).toBe(0n);
     state = advanceCrosschainState(state, 4, { status: "confirmed", txHash: h(4), amountIn: minted, amountOut: received });
     expect(nextCrosschainStep(state)).toBeNull();
+  }, 300_000);
+
+  it("runs the same scenario through runCrosschain with a wallet that sends from the unlocked account, switching chains by routing to the right anvil", async () => {
+    const recipient = Wallet.createRandom().address;
+    const amountIn = 10n ** 17n;
+    const fees: CctpFees = { sourceDomain: BASE.domain, destinationDomain: ARB.domain, readAt: Math.floor(Date.now() / 1000), milliBps: { fast: 1300n, standard: 0n } };
+    const plan = await planCrosschain({
+      from: { chainId: 8453, token: WETH_BASE, amount: amountIn }, to: { chainId: 42161, token: WETH_ARB }, recipient, account,
+      v2Markets, v3Venues, readers, fees, nowSeconds: await chainTime(base),
+    });
+    const chosen = plan.candidates.find(c => c.speed === "standard")!;
+    let current = 8453;
+    const nodeOf = (chainId: number) => (chainId === 8453 ? base : arb);
+    const wallet: CrosschainWallet = {
+      account: async () => account, chainId: async () => current,
+      switchChain: async id => { current = id; },
+      send: async (chainId, c) => {
+        expect(chainId).toBe(current); // the runner switched before asking
+        return await nodeOf(chainId).call("eth_sendTransaction", [{ from: account, to: c.to, data: c.data, value: "0x" + c.value.toString(16) }]) as string;
+      },
+    };
+    const rr: RunnerReaders = {
+      ...readers,
+      receipt: async (rpcs, hash) => {
+        const r = await forkOf(rpcs).call("eth_getTransactionReceipt", [hash]);
+        return r ? { status: r.status === "0x1", blockHash: r.blockHash, logs: r.logs } : null;
+      },
+    };
+    // Circle's part: Iris answers for the burn transaction with a message the throwaway attester signed.
+    const iris = (async (url: string) => {
+      const hash = new URL(url).searchParams.get("transactionHash")!;
+      const receipt = await base.call("eth_getTransactionReceipt", [hash]);
+      const sent = (receipt.logs as Log[]).filter(l => l.topics[0] === MESSAGE_SENT && l.address.toLowerCase() === BASE.messageTransmitter.toLowerCase());
+      const [message] = AbiCoder.defaultAbiCoder().decode(["bytes"], sent[0].data) as unknown as [string];
+      const parsed = parseCctpV2Message(message);
+      const filled = encodeCctpV2Message({ ...parsed, nonce: hexlify(randomBytes(32)), finalityThresholdExecuted: 2000, body: { ...parsed.body, feeExecuted: 0n } });
+      const attestation = new SigningKey(attester.privateKey).sign(keccak256(filled)).serialized;
+      return new Response(JSON.stringify({ messages: [{ status: "complete", message: filled, attestation, eventNonce: "0x01", cctpVersion: 2 }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const saved: string[] = [];
+    const final = await runCrosschain({
+      plan, candidate: chosen, wallet, readers: rr, v2Markets, v3Venues, fees,
+      nowSeconds: () => chainTime(nodeOf(current)),
+      onState: s => { saved.push(JSON.stringify(s)); },
+      sleep: ms => new Promise(r => setTimeout(r, Math.min(ms, 200))), receiptPollMs: 200, receiptTimeoutMs: 60_000,
+      attestation: { fetchImpl: iris, pollMs: 100, timeoutMs: 30_000 },
+    });
+    expect(final.steps.every(s => s.status === "confirmed")).toBe(true);
+    expect(current).toBe(42161);
+    expect(parseCrosschainState(saved.at(-1)!)).toEqual(final);
+    const got = await arb.view(WETH_ARB, ERC20.encodeFunctionData("balanceOf", [recipient]));
+    expect(got).toBe(BigInt(final.steps[4].amountOut!));
+    expect(got >= chosen.minOut).toBe(true);
+    expect(await arb.view(ARB.usdc, ERC20.encodeFunctionData("balanceOf", [account]))).toBe(0n);
   }, 300_000);
 });
