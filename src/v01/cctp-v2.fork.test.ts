@@ -169,3 +169,69 @@ describe("CCTP V2 Base to Arbitrum One on mainnet forks", () => {
     expect(() => verifyCctpMessage(tampered, plan)).toThrow("CCTP_MESSAGE_MISMATCH");
   }, 60_000);
 });
+
+// A second pair on its own two forks: Optimism to Base, fast speed, so the table's newer
+// mainnet entries are exercised by a real burn and a real receive too.
+const OP = CCTP_V2_CHAINS[10];
+const OP_FORK = process.env.REALDEX_CCTP_OP_FORK_URL ?? "https://mainnet.optimism.io";
+const BASE2_FORK = process.env.REALDEX_CCTP_BASE_FORK_URL ?? "https://mainnet.base.org";
+const op = node(`http://127.0.0.1:${PORT + 2}`), base2 = node(`http://127.0.0.1:${PORT + 3}`);
+const forkOf2 = (rpcs: string[]) => rpcs[0] === OP.rpcs[0] ? op : rpcs[0] === BASE.rpcs[0] ? base2 : (() => { throw new Error("unexpected host " + rpcs[0]); })();
+const readers2: V2Readers = {
+  chainId: async rpcs => Number(BigInt(await forkOf2(rpcs).call("eth_chainId"))),
+  head: async rpcs => Number(BigInt(await forkOf2(rpcs).call("eth_blockNumber"))),
+  call: async (rpcs, to, data, block) => String(await forkOf2(rpcs).call("eth_call", [{ to, data }, "0x" + block.toString(16)])).toLowerCase(),
+};
+const fees2 = (): CctpFees => ({ sourceDomain: 2, destinationDomain: 6, readAt: Math.floor(Date.now() / 1000), milliBps: { fast: 1300n, standard: 0n } });
+
+describe("CCTP V2 Optimism to Base on mainnet forks", () => {
+  const dev2 = { op: "", base: "" };
+  beforeAll(async () => {
+    const [o, b] = await Promise.all([startAnvil(OP_FORK, PORT + 2, 10), startAnvil(BASE2_FORK, PORT + 3, 8453)]);
+    op.process = o; base2.process = b;
+    dev2.op = (await op.call("eth_accounts") as string[])[0];
+    dev2.base = (await base2.call("eth_accounts") as string[])[0];
+    const manager = "0x" + (await base2.call("eth_call", [{ to: BASE.messageTransmitter, data: MT.encodeFunctionData("attesterManager") }, "latest"]) as string).slice(26);
+    await base2.call("anvil_setBalance", [manager, "0x" + (10n ** 18n).toString(16)]);
+    await base2.call("anvil_impersonateAccount", [manager]);
+    expect((await base2.send(manager, BASE.messageTransmitter, MT.encodeFunctionData("enableAttester", [attester.address]))).status).toBe("0x1");
+    expect((await base2.send(manager, BASE.messageTransmitter, MT.encodeFunctionData("setSignatureThreshold", [1]))).status).toBe("0x1");
+  }, 180_000);
+  afterAll(() => { op.process?.kill("SIGTERM"); base2.process?.kill("SIGTERM"); });
+
+  async function fundOp(holder: string, amount: bigint): Promise<void> {
+    const abi = AbiCoder.defaultAbiCoder();
+    for (let slot = 0; slot < 24; slot++) {
+      const key = keccak256(abi.encode(["address", "uint256"], [holder, slot]));
+      await op.call("anvil_setStorageAt", [OP.usdc, key, "0x" + amount.toString(16).padStart(64, "0")]);
+      if (await op.view(OP.usdc, USDC.encodeFunctionData("balanceOf", [holder])) === amount) return;
+      await op.call("anvil_setStorageAt", [OP.usdc, key, ZeroHash]);
+    }
+    throw new Error("USDC balance slot not found");
+  }
+
+  it("proves both chains' identity and carries a fast burn across with exactly amount minus the fee", async () => {
+    expect((await verifyCctpChain(OP, readers2)).domain).toBe(2);
+    expect((await verifyCctpChain(BASE, readers2)).domain).toBe(6);
+    const amount = 200_000_000n; // 200 USDC
+    const recipient = Wallet.createRandom().address;
+    await fundOp(dev2.op, amount);
+    const plan = await buildCctpBurnPlan({ from: OP, to: BASE, amount, recipient, burner: dev2.op, speed: "fast", readers: readers2, fees: fees2() });
+    expect(plan.maxFee).toBe(36_000n);
+    expect((await op.send(dev2.op, plan.approval.to, plan.approval.data)).status).toBe("0x1");
+    const receipt = await op.send(dev2.op, plan.burn.to, plan.burn.data);
+    expect(receipt.status).toBe("0x1");
+    expect(await op.view(OP.usdc, USDC.encodeFunctionData("balanceOf", [dev2.op]))).toBe(0n);
+    const sent = receipt.logs.filter(l => l.topics[0] === MESSAGE_SENT && l.address.toLowerCase() === OP.messageTransmitter.toLowerCase());
+    expect(sent).toHaveLength(1);
+    const [message] = AbiCoder.defaultAbiCoder().decode(["bytes"], sent[0].data) as unknown as [string];
+    const feeExecuted = 26_000n;
+    const attested = await attest(message, { nonce: hexlify(randomBytes(32)), finalityThresholdExecuted: 1000, feeExecuted }, attester);
+    verifyCctpMessage(attested.message, plan);
+    const mint = await buildCctpMintPlan({ to: BASE, message: attested.message, attestation: attested.attestation, readers: readers2, plan });
+    expect(mint.expectedMinted).toBe(amount - feeExecuted);
+    expect((await base2.send(dev2.base, mint.mint.to, mint.mint.data)).status).toBe("0x1");
+    expect(await base2.view(BASE.usdc, USDC.encodeFunctionData("balanceOf", [recipient]))).toBe(amount - feeExecuted);
+    await expect(buildCctpMintPlan({ to: BASE, message: attested.message, attestation: attested.attestation, readers: readers2, plan })).rejects.toThrow("CCTP_ALREADY_RECEIVED");
+  }, 180_000);
+});

@@ -48,14 +48,25 @@ function messageFor(p: CctpBurnPlan, over: MessageOver = {}): string {
 }
 
 describe("CCTP V2 chain table", () => {
-  it("is frozen and holds the four pinned chains", () => {
+  it("is frozen and holds the pinned mainnet and testnet chains", () => {
     expect(Object.isFrozen(CCTP_V2_CHAINS)).toBe(true);
     expect(Object.isFrozen(BASE) && Object.isFrozen(BASE.rpcs)).toBe(true);
-    expect(Object.keys(CCTP_V2_CHAINS)).toEqual(["8453", "42161", "84532", "421614"]);
+    expect(Object.keys(CCTP_V2_CHAINS)).toEqual(["1", "10", "130", "137", "143", "146", "480", "999", "1329", "8453", "42161", "43114", "59144", "84532", "421614"]);
     expect([BASE, ARB, BASE_SEPOLIA, ARB_SEPOLIA].map(c => c.domain)).toEqual([6, 3, 6, 3]);
+    const domains = Object.values(CCTP_V2_CHAINS).filter(c => c.network === "mainnet").map(c => [c.chainId, c.domain]);
+    expect(Object.fromEntries(domains)).toEqual({ 1: 0, 10: 2, 130: 10, 137: 7, 143: 15, 146: 13, 480: 14, 999: 19, 1329: 16, 8453: 6, 42161: 3, 43114: 1, 59144: 11 });
     expect(BASE.irisHost).toBe("https://iris-api.circle.com");
     expect(ARB_SEPOLIA.irisHost).toBe("https://iris-api-sandbox.circle.com");
     for (const c of Object.values(CCTP_V2_CHAINS)) expect(new Set(c.rpcs).size).toBe(2);
+    for (const c of Object.values(CCTP_V2_CHAINS).filter(x => x.network === "mainnet")) {
+      expect(c.tokenMessenger).toBe("0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d");
+      expect(c.messageTransmitter).toBe("0x81D40F21F12A8F0E3252Bccb954D722d4c464B64");
+      expect(c.irisHost).toBe("https://iris-api.circle.com");
+    }
+    const all = Object.values(CCTP_V2_CHAINS);
+    expect(new Set(all.map(c => c.rpcs[0])).size).toBe(all.length); // the readers' test double finds a chain by its first host
+    expect(new Set(all.flatMap(c => c.rpcs)).size).toBe(all.length * 2);
+    expect(new Set(all.filter(c => c.network === "mainnet").map(c => c.domain)).size).toBe(13);
   });
 });
 
@@ -168,6 +179,9 @@ describe("buildCctpBurnPlan", () => {
   it("refuses mixing mainnet and testnet, in either direction", async () => {
     await expect(plan({ to: ARB_SEPOLIA, fees: FEES() })).rejects.toThrow("CCTP_NETWORK_MIX");
     await expect(plan({ from: BASE_SEPOLIA })).rejects.toThrow("CCTP_NETWORK_MIX");
+    const OP = CCTP_V2_CHAINS[10];
+    await expect(plan({ from: OP, to: ARB_SEPOLIA, fees: FEES() })).rejects.toThrow("CCTP_NETWORK_MIX");
+    await expect(plan({ from: BASE_SEPOLIA, to: OP, fees: FEES() })).rejects.toThrow("CCTP_NETWORK_MIX");
   });
   it("works on the testnet pair", async () => {
     const p = await plan({ from: BASE_SEPOLIA, to: ARB_SEPOLIA });

@@ -11,7 +11,7 @@ export const V2_SWAP_TOPIC = id("Swap(address,uint256,uint256,uint256,uint256,ad
 export const MARKET_LIST_SCHEMA = "realdex.market-list.v1";
 export const MARKET_LIST_SCHEMA_V2 = "realdex.market-list.v2";
 export const DEFAULT_FEE_BPS = 30;
-const MAX_MARKETS = 20;
+const MAX_MARKETS = 60;
 const ENTRY_KEYS = ["id", "label", "kind", "chainId", "blockSeconds", "rpcs", "factory", "pair", "base", "quote"] as const;
 
 export type MarketToken = { symbol: string; address: string; decimals: number };

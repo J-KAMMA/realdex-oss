@@ -12,7 +12,9 @@ const swap = (block: number, in0: bigint, in1: bigint, out0: bigint, out1: bigin
 
 describe("Uniswap V2 read-only market", () => {
   it("accepts the shipped example and refuses unknown fields, kinds and shared hosts", () => {
-    expect(parseMarketList(example).map(m => m.id)).toEqual(["base-univ2-weth-usdc", "base-sushiv2-weth-usdc", "base-baseswap-weth-usdc", "base-univ2-cbbtc-weth", "base-univ2-cbbtc-usdc", "arb-univ2-weth-usdc", "arb-sushiv2-weth-usdc", "arb-sushiv2-weth-usdce", "eth-univ2-weth-usdc", "eth-sushiv2-weth-usdc", "polygon-quickv2-wpol-usdce", "polygon-sushiv2-wpol-usdce", "bnb-pancakev2-wbnb-usdt", "bnb-pancakev2-wbnb-usdc", "avax-joev1-wavax-usdc", "avax-pangolin-wavax-usdc", "base-sepolia-univ2-weth-usdc"]);
+    expect(parseMarketList(example).map(m => m.id)).toEqual([
+      "base-univ2-weth-usdc", "base-sushiv2-weth-usdc", "base-baseswap-weth-usdc", "base-univ2-cbbtc-weth", "base-univ2-cbbtc-usdc", "arb-univ2-weth-usdc", "arb-sushiv2-weth-usdc", "arb-sushiv2-weth-usdce", "eth-univ2-weth-usdc", "eth-sushiv2-weth-usdc", "polygon-quickv2-wpol-usdce", "polygon-sushiv2-wpol-usdce", "bnb-pancakev2-wbnb-usdt", "bnb-pancakev2-wbnb-usdc", "avax-joev1-wavax-usdc", "avax-pangolin-wavax-usdc", "eth-univ2-weth-usdt", "eth-univ2-weth-dai", "eth-univ2-wbtc-weth", "eth-univ2-usdt-usdc", "eth-univ2-dai-usdc", "eth-sushiv2-weth-usdt", "eth-sushiv2-weth-dai", "eth-sushiv2-wbtc-weth", "polygon-quickv2-wpol-usdt", "polygon-quickv2-wbtc-usdce", "polygon-quickv2-usdt-usdce", "polygon-quickv2-dai-usdce", "bnb-pancakev2-btcb-wbnb", "bnb-pancakev2-usdt-usdc", "bnb-pancakev2-btcb-usdt", "avax-joev1-wbtce-wavax", "avax-joev1-btcb-wavax", "base-sepolia-univ2-weth-usdc",
+    ]);
     const clone = () => JSON.parse(JSON.stringify(example));
     const extra = clone(); extra.markets[0].bogus = 1;
     expect(() => parseMarketList(extra)).toThrow("MARKET_LIST_ENTRY_INVALID");
@@ -24,6 +26,22 @@ describe("Uniswap V2 read-only market", () => {
     expect(() => parseMarketList(local)).toThrow();
     const dup = clone(); dup.markets[1].id = dup.markets[0].id;
     expect(() => parseMarketList(dup)).toThrow("MARKET_LIST_ENTRY_INVALID");
+  });
+
+  it("holds up to 60 markets and refuses 61, and pins the stablecoin and BTC pairs by id", () => {
+    const list = parseMarketList(example);
+    const byId = (id: string) => { const m = list.find(x => x.id === id); if (!m) throw new Error("example entry missing: " + id); return m; };
+    expect(list.length).toBeGreaterThan(30);
+    const many = (n: number) => ({ schema: "realdex.market-list.v2", markets: Array.from({ length: n }, (_, i) => ({ ...JSON.parse(JSON.stringify(example.markets[0])), id: "m-" + i })) });
+    expect(parseMarketList(many(60))).toHaveLength(60);
+    expect(() => parseMarketList(many(61))).toThrow("MARKET_LIST_INVALID");
+    expect(byId("eth-univ2-weth-usdt")).toMatchObject({ label: "WETH/USDT · Uniswap V2 · Ethereum", chainId: 1, base: { symbol: "WETH", decimals: 18 }, quote: { symbol: "USDT", decimals: 6 } });
+    expect(byId("eth-univ2-wbtc-weth")).toMatchObject({ label: "WBTC/WETH · Uniswap V2 · Ethereum", base: { symbol: "WBTC", decimals: 8 } });
+    expect(byId("eth-univ2-dai-usdc")).toMatchObject({ base: { symbol: "DAI", decimals: 18 }, quote: { symbol: "USDC", decimals: 6 } });
+    expect(byId("polygon-quickv2-wbtc-usdce")).toMatchObject({ chainId: 137, base: { symbol: "WBTC", decimals: 8 }, quote: { symbol: "USDC.e", decimals: 6 } });
+    expect(byId("bnb-pancakev2-btcb-wbnb")).toMatchObject({ chainId: 56, feeBps: 25, base: { symbol: "BTCB", decimals: 18 } });
+    expect(byId("avax-joev1-wbtce-wavax")).toMatchObject({ chainId: 43114, base: { symbol: "WBTC.e", decimals: 8 }, quote: { symbol: "WAVAX", decimals: 18 } });
+    for (const m of list) { const parts = m.label.split(" · "); expect(parts).toHaveLength(3); expect(parts[0]).toBe(m.base.symbol + "/" + m.quote.symbol); }
   });
 
   it("gives every entry of one factory the same router and an explicit fee (30 bps, PancakeSwap 25)", () => {
