@@ -328,10 +328,10 @@ export type StepApproval = StepCall & { token: string; spender: string; amount: 
 export type BuiltStep<P> = { chainId: number; calls: StepCall[]; approval?: StepApproval; expectedOut: bigint; minOut: bigint; plan: P };
 export type SwapStepPlan = { kind: "v2"; plan: V2RoutePlan } | { kind: "v3"; plan: V3SwapPlan } | { kind: "none" };
 
-type SwapStepInput = { chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; /** Receives the swap output. */ recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; /** A route from planning to build and re-prove; omitted, the best route is quoted afresh. */ route?: UnifiedRoute };
+export type SwapStepInput = { chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; /** Receives the swap output. */ recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; /** A route from planning to build and re-prove; omitted, the best route is quoted afresh. */ route?: UnifiedRoute };
 
 /** Re-quotes on `amountIn`, builds the plan with the existing builders, revalidates it and returns the call(s). */
-async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<SwapStepPlan>> {
+export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<SwapStepPlan>> {
   const slippageBps = input.slippageBps ?? CROSSCHAIN_DEFAULT_SLIPPAGE_BPS;
   checkSlippage(slippageBps);
   if (typeof input.amountIn !== "bigint" || input.amountIn <= 0n) bad();
