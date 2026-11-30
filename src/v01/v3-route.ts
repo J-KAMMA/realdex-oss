@@ -1,6 +1,7 @@
 import { Interface, getAddress, keccak256, solidityPacked, toUtf8Bytes } from "ethers";
 import { assertDistinctPublicRpcEndpoints } from "../release/evm-json-rpc-reader";
 import type { V2MarketSpec } from "./uniswap-v2-market";
+import { quoteSolidlyVenues, type SolidlyLeg, type SolidlyRouteQuote, type SolidlyVenueSpec } from "./solidly-route";
 import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, bestV2Route, readV2PairState, type V2Readers, type V2RouteQuote } from "./v2-route";
 
 // Pure planning for Uniswap V3 (and same-interface forks such as PancakeSwap V3) swaps through
@@ -284,7 +285,9 @@ export async function revalidateV3SwapPlan(plan: V3SwapPlan, readers: V2Readers,
 export type UnifiedRouteBase = { id: string; label: string; chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; amountOut: bigint; hops: 1 | 2; priceImpactBps: number | null; best: boolean };
 export type UnifiedV2Route = UnifiedRouteBase & { kind: "v2"; quote: V2RouteQuote; planner: { kind: "v2"; marketIds: string[] } };
 export type UnifiedV3Route = UnifiedRouteBase & { kind: "v3"; quote: V3RouteQuote; planner: { kind: "v3"; venueId: string; path: string[]; fees: number[] } };
-export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route;
+/** `path` and `fees` (millionths per leg) are repeated at the top of the planner so list code written for V3 reads it unchanged. */
+export type UnifiedSolidlyRoute = UnifiedRouteBase & { kind: "solidly"; quote: SolidlyRouteQuote; planner: { kind: "solidly"; venueId: string; routes: SolidlyLeg[]; path: string[]; fees: number[] } };
+export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute;
 
 /**
  * One best-first list of V2 and V3 candidates for a token pair on one chain. `planner` says which
@@ -292,7 +295,7 @@ export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route;
  * venue, path and fees. A venue whose reads fail or disagree is left out, never guessed.
  * Two-hop V3 paths go through the tokens the chain's V2 markets mention (and `extraIntermediates`).
  */
-export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = []): Promise<UnifiedRoute[]> {
+export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = []): Promise<UnifiedRoute[]> {
   if (typeof amountIn !== "bigint" || amountIn <= 0n) throw new Error("V3_AMOUNT_INVALID");
   const a = normalize(tokenIn), b = normalize(tokenOut);
   if (a === b) throw new Error("V3_ROUTE_INVALID");
@@ -304,13 +307,16 @@ export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: re
   const intermediates = [...mids];
   const label = new Map(markets.map(m => [m.id, m.label]));
   const readReserves = async (m: V2MarketSpec) => { try { const s = await readV2PairState(m, readers); return { reserveBase: s.reserveBase, reserveQuote: s.reserveQuote }; } catch { return { reserveBase: 0n, reserveQuote: 0n }; } };
-  const [v2, v3] = await Promise.all([
+  const solidlyHere = solidlyVenues.filter(v => v.chainId === chainId);
+  const [v2, v3, solidly] = await Promise.all([
     markets.length ? bestV2Route(markets, a, b, amountIn, readReserves, chainId) : Promise.resolve([] as V2RouteQuote[]),
     Promise.all(venues.map(v => quoteVenue(v, a, b, amountIn, intermediates, readers).catch(() => [] as V3RouteQuote[]))).then(x => x.flat()),
+    solidlyHere.length ? quoteSolidlyVenues(solidlyHere, a, b, amountIn, intermediates, readers).catch(() => [] as SolidlyRouteQuote[]) : Promise.resolve([] as SolidlyRouteQuote[]),
   ]);
   const routes: UnifiedRoute[] = [
     ...v2.map((q): UnifiedV2Route => ({ kind: "v2", id: q.id, label: q.legs.map(id => label.get(id) ?? id).join(" → "), chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: q.priceImpactBps, best: false, quote: q, planner: { kind: "v2", marketIds: [...q.legs] } })),
     ...v3.map((q): UnifiedV3Route => ({ kind: "v3", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "v3", venueId: q.venueId, path: [...q.path], fees: [...q.fees] } })),
+    ...solidly.map((q): UnifiedSolidlyRoute => ({ kind: "solidly", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "solidly", venueId: q.venueId, routes: q.legs.map(l => ({ ...l })), path: [...q.path], fees: [...q.fees] } })),
   ];
   routes.sort((x, y) => (x.amountOut === y.amountOut ? 0 : x.amountOut > y.amountOut ? -1 : 1) || x.hops - y.hops || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
   if (routes.length) routes[0].best = true;
