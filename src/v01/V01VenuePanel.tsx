@@ -4,12 +4,15 @@ import type { V2MarketSpec } from "./uniswap-v2-market";
 import { V2_EXECUTION_CHAIN_IDS, buildV2RoutePlan, liveV2Readers, revalidateV2RoutePlan, type V2RoutePlan } from "./v2-route";
 import { bestRoute, buildV3SwapPlan, parseV3Venues, revalidateV3SwapPlan, type UnifiedRoute, type V3SwapPlan } from "./v3-route";
 import v3VenuesExample from "./v3-venues.example.json";
+import { buildSolidlySwapPlan, parseSolidlyVenues, revalidateSolidlySwapPlan, type SolidlySwapPlan } from "./solidly-route";
+import solidlyVenuesExample from "./solidly-venues.example.json";
 
 const V3_VENUES = parseV3Venues(v3VenuesExample);
-type Plan = (V2RoutePlan & { kind: "v2" }) | (V3SwapPlan & { kind: "v3" });
+const SOLIDLY_VENUES = parseSolidlyVenues(solidlyVenuesExample);
+type Plan = (V2RoutePlan & { kind: "v2" }) | (V3SwapPlan & { kind: "v3" }) | (SolidlySwapPlan & { kind: "solidly" });
 const planRpcs = (p: Plan) => p.kind === "v2" ? p.route.legs[0].rpcs : p.route.rpcs;
-const planFees = (p: Plan) => p.kind === "v2" ? p.route.legs.map(l => l.feeBps / 100 + "%") : p.route.fees.map(f => f / 10000 + "%");
-const revalidate = (p: Plan, readers: ReturnType<typeof liveV2Readers>) => p.kind === "v2" ? revalidateV2RoutePlan(p, readers) : revalidateV3SwapPlan(p, readers, Math.floor(Date.now() / 1000));
+const planFees = (p: Plan) => p.kind === "v2" ? p.route.legs.map(l => l.feeBps / 100 + "%") : p.kind === "v3" ? p.route.fees.map(f => f / 10000 + "%") : ["Solidly"];
+const revalidate = (p: Plan, readers: ReturnType<typeof liveV2Readers>) => p.kind === "v2" ? revalidateV2RoutePlan(p, readers) : p.kind === "v3" ? revalidateV3SwapPlan(p, readers, Math.floor(Date.now() / 1000)) : revalidateSolidlySwapPlan(p, readers, Math.floor(Date.now() / 1000));
 import { rpc } from "./price-history";
 import { readV2Journal, recordV2Sent, refreshV2Entry, updateV2Journal, type V2JournalEntry } from "./v2-journal";
 
@@ -51,7 +54,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
   const venues = props.markets.filter(m => m.chainId === market.chainId);
   const symbolOf = (address: string) => { const a = address.toLowerCase(); for (const m of props.markets) { if (m.base.address === a) return m.base.symbol; if (m.quote.address === a) return m.quote.symbol; } return address.slice(0, 6); };
   const venueOf = (id: string) => (venues.find(m => m.id === id)?.label.split(" · ")[1] ?? id).replace(" V2", "");
-  const routeLabel = (q: UnifiedRoute) => q.kind === "v2" ? venueOf(q.planner.marketIds[0]) + " V2" + (q.hops === 2 ? " · " + q.quote.path.map(symbolOf).join("→") : "") : (V3_VENUES.find(v => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " " + q.planner.fees.map(f => f / 10000 + "%").join("/") + (q.hops === 2 ? " · " + q.planner.path.map(symbolOf).join("→") : "");
+  const routeLabel = (q: UnifiedRoute) => q.kind === "v2" ? venueOf(q.planner.marketIds[0]) + " V2" + (q.hops === 2 ? " · " + q.quote.path.map(symbolOf).join("→") : "") : ((q.kind === "solidly" ? SOLIDLY_VENUES : V3_VENUES).find(v => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " " + q.planner.fees.map(f => f / 10000 + "%").join("/") + (q.hops === 2 ? " · " + q.planner.path.map(symbolOf).join("→") : "");
   const reset = () => { setQuotes(undefined); setPlan(undefined); setStatus(""); setError(""); };
   const step = async (work: () => Promise<void>) => {
     if (busy) return; setBusy(true); setError("");
@@ -62,7 +65,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
     setPlan(undefined);
     const amountIn = parseUnits(amount.trim() || "0", tokenIn.decimals);
     const readers = liveV2Readers();
-    const list = await bestRoute(venues, V3_VENUES, tokenIn.address, tokenOut.address, amountIn, readers, market.chainId);
+    const list = await bestRoute(venues, V3_VENUES, tokenIn.address, tokenOut.address, amountIn, readers, market.chainId, [], SOLIDLY_VENUES);
     if (!list.length) throw new Error("V2_NO_LIQUIDITY");
     setQuotes(list); setVenue(list.find(q => q.best)?.id ?? list[0].id);
   });
@@ -78,6 +81,11 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
       const legs = chosen.planner.marketIds.map(id => venues.find(m => m.id === id));
       if (legs.some(l => !l)) throw new Error("V2_ROUTE_INVALID");
       next = { ...(await buildV2RoutePlan({ ...common, legs: legs as V2MarketSpec[], tokenIn: tokenIn.address })), kind: "v2" };
+    } else if (chosen.planner.kind === "solidly") {
+      const planner = chosen.planner;
+      const venue = SOLIDLY_VENUES.find(v => v.id === planner.venueId);
+      if (!venue) throw new Error("SOLIDLY_ROUTE_INVALID");
+      next = { ...(await buildSolidlySwapPlan({ ...common, venue, routes: planner.routes })), kind: "solidly" };
     } else {
       const v3 = V3_VENUES.find(v => v.id === (chosen.planner as { venueId: string }).venueId);
       if (!v3) throw new Error("V3_ROUTE_INVALID");
