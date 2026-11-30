@@ -206,6 +206,7 @@ describe.each([
   { name: "Polygon PoS", marketId: "polygon-quickv2-wpol-usdce", forkUrl: process.env.REALDEX_FORK_URL_POLYGON ?? "https://polygon.drpc.org" },
   { name: "BNB Chain", marketId: "bnb-pancakev2-wbnb-usdt", forkUrl: process.env.REALDEX_FORK_URL_BNB ?? "https://bsc-dataseed.binance.org" },
   { name: "Avalanche C-Chain", marketId: "avax-joev1-wavax-usdc", forkUrl: process.env.REALDEX_FORK_URL_AVALANCHE ?? "https://api.avax.network/ext/bc/C/rpc" },
+  { name: "Gnosis", marketId: "gnosis-sushiv2-wxdai-usdc", forkUrl: process.env.REALDEX_FORK_URL_GNOSIS ?? "https://rpc.gnosischain.com" },
 ])("Uniswap V2 swap on mainnet forks: $name", ({ marketId, forkUrl }) => {
   const m = parseMarketList(example).find(x => x.id === marketId)!;
   const port = 19545 + Math.floor(Math.random() * 1000);
@@ -261,6 +262,13 @@ describe.each([
   { name: "Arbitrum One", venueId: "arb-univ3", token: "WETH", mid: undefined as string | undefined, weth: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", usdc: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", forkUrl: process.env.REALDEX_FORK_URL_ARBITRUM ?? "https://arb1.arbitrum.io/rpc" },
   { name: "Optimism", venueId: "op-univ3", token: "WETH", mid: undefined as string | undefined, weth: "0x4200000000000000000000000000000000000006", usdc: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", forkUrl: process.env.REALDEX_FORK_URL_OPTIMISM ?? "https://mainnet.optimism.io" },
   { name: "BNB Chain (PancakeSwap V3)", venueId: "bnb-pancakev3", token: "WBNB", mid: undefined as string | undefined, weth: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", usdc: "0x55d398326f99059fF775485246999027B3197955", forkUrl: process.env.REALDEX_FORK_URL_BNB ?? "https://bsc-dataseed.binance.org" },
+  { name: "Unichain", venueId: "unichain-univ3", token: "WETH", mid: undefined as string | undefined, weth: "0x4200000000000000000000000000000000000006", usdc: "0x078D782b760474a361dDA0AF3839290b0EF57AD6", forkUrl: process.env.REALDEX_FORK_URL_UNICHAIN ?? "https://mainnet.unichain.org" },
+  { name: "Zora", venueId: "zora-univ3", token: "WETH", mid: undefined as string | undefined, weth: "0x4200000000000000000000000000000000000006", usdc: "0xCccCCccc7021b32EBb4e8C08314bD62F7c653EC4", forkUrl: process.env.REALDEX_FORK_URL_ZORA ?? "https://rpc.zora.energy" },
+  { name: "Ink", venueId: "ink-univ3", token: "WETH", mid: undefined as string | undefined, weth: "0x4200000000000000000000000000000000000006", usdc: "0xF1815bd50389c46847f0Bda824eC8da914045D14", forkUrl: process.env.REALDEX_FORK_URL_INK ?? "https://rpc-gel.inkonchain.com" },
+  { name: "Linea (Uniswap V3)", venueId: "linea-univ3", token: "WETH", mid: undefined as string | undefined, weth: "0xe5D7C2a44FfDDf6b295A15c148167daaAf5Cf34f", usdc: "0x176211869cA2b568f2A7D4EE941E073a821EE1ff", forkUrl: process.env.REALDEX_FORK_URL_LINEA ?? "https://rpc.linea.build" },
+  { name: "Linea (PancakeSwap V3)", venueId: "linea-pancakev3", token: "WETH", mid: undefined as string | undefined, weth: "0xe5D7C2a44FfDDf6b295A15c148167daaAf5Cf34f", usdc: "0x176211869cA2b568f2A7D4EE941E073a821EE1ff", forkUrl: process.env.REALDEX_FORK_URL_LINEA ?? "https://rpc.linea.build" },
+  { name: "World Chain", venueId: "worldchain-univ3", token: "WETH", mid: undefined as string | undefined, weth: "0x4200000000000000000000000000000000000006", usdc: "0x79A02482A880bCE3F13e09Da970dC34db4CD24d1", forkUrl: process.env.REALDEX_FORK_URL_WORLDCHAIN ?? "https://worldchain-mainnet.g.alchemy.com/public" },
+  { name: "Monad", venueId: "monad-univ3", token: "WMON", mid: undefined as string | undefined, weth: "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A", usdc: "0x754704Bc059F8C67012fEd69BC8A327a5aafb603", forkUrl: process.env.REALDEX_FORK_URL_MONAD ?? "https://monad-mainnet.drpc.org" },
 ])("Uniswap V3 swap on mainnet forks: $name", ({ venueId, mid, weth, usdc, forkUrl }) => {
   const venue = parseV3Venues(v3Example).find(x => x.id === venueId)!;
   const port = 20545 + Math.floor(Math.random() * 1000);

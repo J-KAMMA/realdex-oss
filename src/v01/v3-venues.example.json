@@ -90,6 +90,105 @@
       "feeTiers": [100, 500, 3000, 10000]
     },
     {
+      "id": "unichain-univ3",
+      "label": "Uniswap V3 · Unichain",
+      "kind": "uniswap-v3",
+      "chainId": 130,
+      "rpcs": ["https://mainnet.unichain.org", "https://unichain-rpc.publicnode.com"],
+      "factory": "0x1f98400000000000000000000000000000000003",
+      "quoterV2": "0x385a5cf5f83e99f7bb2852b6a19c3538b9fa7658",
+      "swapRouter02": "0x73855d06de49d0fe4a9c42636ba96c62da12ff9c",
+      "feeTiers": [100, 500, 3000, 10000]
+    },
+    {
+      "id": "worldchain-univ3",
+      "label": "Uniswap V3 · World Chain",
+      "kind": "uniswap-v3",
+      "chainId": 480,
+      "rpcs": ["https://worldchain-mainnet.g.alchemy.com/public", "https://480.rpc.thirdweb.com"],
+      "factory": "0x7a5028BDa40e7B173C278C5342087826455ea25a",
+      "quoterV2": "0x10158D43e6cc414deE1Bd1eB0EfC6a5cBCfF244c",
+      "swapRouter02": "0x091AD9e2e6e5eD44c1c66dB50e49A601F9f36cF6",
+      "feeTiers": [100, 500, 3000, 10000]
+    },
+    {
+      "id": "celo-univ3",
+      "label": "Uniswap V3 · Celo",
+      "kind": "uniswap-v3",
+      "chainId": 42220,
+      "rpcs": ["https://forno.celo.org", "https://celo.drpc.org"],
+      "factory": "0xAfE208a311B21f13EF87E33A90049fC17A7acDEc",
+      "quoterV2": "0x82825d0554fA07f7FC52Ab63c961F330fdEFa8E8",
+      "swapRouter02": "0x5615CDAb10dc425a742d643d949a7F474C01abc4",
+      "feeTiers": [100, 500, 3000, 10000]
+    },
+    {
+      "id": "zora-univ3",
+      "label": "Uniswap V3 · Zora",
+      "kind": "uniswap-v3",
+      "chainId": 7777777,
+      "rpcs": ["https://rpc.zora.energy", "https://zora.drpc.org"],
+      "factory": "0x7145F8aeef1f6510E92164038E1B6F8cB2c42Cbb",
+      "quoterV2": "0x11867e1b3348F3ce4FcC170BC5af3d23E07E64Df",
+      "swapRouter02": "0x7De04c96BE5159c3b5CeffC82aa176dc81281557",
+      "feeTiers": [100, 500, 3000, 10000]
+    },
+    {
+      "id": "zksync-univ3",
+      "label": "Uniswap V3 · ZKsync Era",
+      "kind": "uniswap-v3",
+      "chainId": 324,
+      "rpcs": ["https://mainnet.era.zksync.io", "https://zksync.drpc.org"],
+      "factory": "0x8FdA5a7a8dCA67BBcDd10F02Fa0649A937215422",
+      "quoterV2": "0x8Cb537fc92E26d8EBBb760E632c95484b6Ea3e28",
+      "swapRouter02": "0x99c56385daBCE3E81d8499d0b8d0257aBC07E8A3",
+      "feeTiers": [100, 500, 3000, 10000]
+    },
+    {
+      "id": "monad-univ3",
+      "label": "Uniswap V3 · Monad",
+      "kind": "uniswap-v3",
+      "chainId": 143,
+      "rpcs": ["https://rpc.monad.xyz", "https://monad-mainnet.drpc.org"],
+      "factory": "0x204faca1764b154221e35c0d20abb3c525710498",
+      "quoterV2": "0x661e93cca42afacb172121ef892830ca3b70f08d",
+      "swapRouter02": "0xfe31f71c1b106eac32f1a19239c9a9a72ddfb900",
+      "feeTiers": [100, 500, 3000, 10000]
+    },
+    {
+      "id": "linea-univ3",
+      "label": "Uniswap V3 · Linea",
+      "kind": "uniswap-v3",
+      "chainId": 59144,
+      "rpcs": ["https://rpc.linea.build", "https://linea-rpc.publicnode.com"],
+      "factory": "0x31FAfd4889FA1269F7a13A66eE0fB458f27D72A9",
+      "quoterV2": "0x58ead433ea99708604c4dd7c9b7e80c70976e202",
+      "swapRouter02": "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a",
+      "feeTiers": [100, 500, 3000, 10000]
+    },
+    {
+      "id": "linea-pancakev3",
+      "label": "PancakeSwap V3 · Linea",
+      "kind": "uniswap-v3",
+      "chainId": 59144,
+      "rpcs": ["https://rpc.linea.build", "https://linea-rpc.publicnode.com"],
+      "factory": "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865",
+      "quoterV2": "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
+      "swapRouter02": "0x678Aa4bF4E210cf2166753e054d5b7c31cc7fa86",
+      "feeTiers": [100, 500, 2500, 10000]
+    },
+    {
+      "id": "ink-univ3",
+      "label": "Uniswap V3 · Ink",
+      "kind": "uniswap-v3",
+      "chainId": 57073,
+      "rpcs": ["https://rpc-gel.inkonchain.com", "https://ink.drpc.org"],
+      "factory": "0x640887a9ba3a9c53ed27d0f7e8246a4f933f3424",
+      "quoterV2": "0x96b572d2d880cf2fa2563651bd23ade6f5516652",
+      "swapRouter02": "0x177778f19e89dd1012bdbe603f144088a95c4b53",
+      "feeTiers": [100, 500, 3000, 10000]
+    },
+    {
       "id": "base-sepolia-univ3",
       "label": "Uniswap V3 · Base Sepolia (test network)",
       "kind": "uniswap-v3",

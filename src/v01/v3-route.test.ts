@@ -113,7 +113,7 @@ describe("parseV3Venues", () => {
   const entry = () => JSON.parse(JSON.stringify(venuesExample.venues[0]));
   const list = (venueList: unknown[]) => ({ schema: "realdex.v3-venues.v1", venues: venueList });
   it("accepts the shipped example", () => {
-    expect(venues.map(v => v.id)).toEqual(["base-univ3", "arb-univ3", "eth-univ3", "op-univ3", "polygon-univ3", "bnb-univ3", "bnb-pancakev3", "avax-univ3", "base-sepolia-univ3"]);
+    expect(venues.map(v => v.id)).toEqual(["base-univ3", "arb-univ3", "eth-univ3", "op-univ3", "polygon-univ3", "bnb-univ3", "bnb-pancakev3", "avax-univ3", "unichain-univ3", "worldchain-univ3", "celo-univ3", "zora-univ3", "zksync-univ3", "monad-univ3", "linea-univ3", "linea-pancakev3", "ink-univ3", "base-sepolia-univ3"]);
     for (const v of venues) { expect(v.factory).toBe(v.factory.toLowerCase()); expect(v.rpcs.length).toBeGreaterThanOrEqual(2); }
     expect(venues.find(v => v.id === "op-univ3")!.chainId).toBe(10);
   });
