@@ -385,7 +385,11 @@ describe.each([
     expect((await sendTx(from, plan.approval.token, ERC20.encodeFunctionData("approve", [plan.approval.spender, plan.approval.amount]))).status).toBe("0x1");
     await revalidateSolidlySwapPlan(plan, forkReaders, now);
     expect((await sendTx(from, plan.swap.to, plan.swap.data)).status).toBe("0x1");
-    expect(await read(tokenOut, ERC20.encodeFunctionData("balanceOf", [from])) - before).toBe(plan.expectedOut);
+    const received = await read(tokenOut, ERC20.encodeFunctionData("balanceOf", [from])) - before;
+    // Aerodrome Slipstream pools charge a dynamic fee that can come in below the quoter's, so the
+    // user may receive slightly more than quoted: never less, and at most 0.1% more.
+    if (venue.slipstream && plan.swap.to === venue.slipstream.swapRouter) { expect(received >= plan.expectedOut).toBe(true); expect(received <= plan.expectedOut + plan.expectedOut / 1000n).toBe(true); }
+    else expect(received).toBe(plan.expectedOut);
     expect(await read(tokenIn, ERC20.encodeFunctionData("allowance", [from, plan.approval.spender]))).toBe(0n);
     return plan;
   };
