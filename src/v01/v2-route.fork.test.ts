@@ -4,8 +4,10 @@ import { AbiCoder, Interface } from "ethers";
 import example from "./market-list.example.json";
 import { parseMarketList, type V2MarketSpec } from "./uniswap-v2-market";
 import { bestV2Route, buildV2RoutePlan, buildV2SwapPlan, readV2PairState, revalidateV2RoutePlan, revalidateV2SwapPlan, type V2Readers } from "./v2-route";
-import { bestRoute, buildV3SwapPlan, parseV3Venues, revalidateV3SwapPlan } from "./v3-route";
+import { bestRoute, buildV3SwapPlan, parseV3Venues, revalidateV3SwapPlan, type UnifiedRoute } from "./v3-route";
 import v3Example from "./v3-venues.example.json";
+import { buildSolidlySwapPlan, parseSolidlyVenues, revalidateSolidlySwapPlan } from "./solidly-route";
+import solidlyExample from "./solidly-venues.example.json";
 
 // Creation code of contracts/test/MockERC20.sol (solc 0.8.26, optimizer 200 runs). It is only
 // ever deployed on the throwaway fork, to give the two-hop test a third token.
@@ -328,5 +330,94 @@ describe.each([
     expect((await sendTx(from, plan.swap.to, plan.swap.data)).status).toBe("0x1");
     expect(await read(usdc, ERC20.encodeFunctionData("balanceOf", [from])) - before).toBe(plan.expectedOut);
     expect(await read(weth, ERC20.encodeFunctionData("allowance", [from, plan.approval.spender]))).toBe(0n);
+  }, 180_000);
+});
+
+// Solidly-style swaps (Aerodrome, Velodrome V2) and their Slipstream pools through the real routers,
+// on forks of the chains that serve state. Each fork gets its own anvil; nothing reaches the real chains.
+describe.each([
+  { name: "Base (Aerodrome)", venueId: "base-aerodrome", weth: "0x4200000000000000000000000000000000000006", usdc: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", stableOut: "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA", forkUrl: process.env.REALDEX_FORK_URL_BASE ?? "https://mainnet.base.org" },
+  { name: "Optimism (Velodrome V2)", venueId: "op-velodrome", weth: "0x4200000000000000000000000000000000000006", usdc: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", stableOut: "0x7F5c764cBc14f9669B88837ca1490cCa17c31607", forkUrl: process.env.REALDEX_FORK_URL_OPTIMISM ?? "https://mainnet.optimism.io" },
+])("Solidly swap on mainnet forks: $name", ({ venueId, weth, usdc, stableOut, forkUrl }) => {
+  const venue = parseSolidlyVenues(solidlyExample).find(x => x.id === venueId)!;
+  const port = 21545 + Math.floor(Math.random() * 1000);
+  const url = "http://127.0.0.1:" + port;
+  let proc: ChildProcess;
+  let n = 0;
+  const rpcCall = async (method: string, params: unknown[] = []): Promise<any> => {
+    const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++n, method, params }) });
+    const body = await response.json() as { result?: unknown; error?: { message: string } };
+    if (body.error) throw new Error(body.error.message);
+    return body.result;
+  };
+  const sendTx = async (from: string, to: string, data: string, value = 0n) => {
+    const hash = await rpcCall("eth_sendTransaction", [{ from, to, data, value: "0x" + value.toString(16) }]);
+    for (let i = 0; i < 100; i++) { const r = await rpcCall("eth_getTransactionReceipt", [hash]); if (r) return r as { status: string }; await new Promise(res => setTimeout(res, 200)); }
+    throw new Error("receipt not found: " + hash);
+  };
+  const read = async (to: string, data: string) => BigInt(await rpcCall("eth_call", [{ to, data }, "latest"]));
+  const forkReaders: V2Readers = {
+    chainId: async () => Number(BigInt(await rpcCall("eth_chainId"))),
+    head: async () => Number(BigInt(await rpcCall("eth_blockNumber"))),
+    call: async (_rpcs, to, data, block) => String(await rpcCall("eth_call", [{ to, data }, "0x" + block.toString(16)])).toLowerCase(),
+  };
+  const nowTs = async () => Number(BigInt((await rpcCall("eth_getBlockByNumber", ["latest", false])).timestamp));
+
+  // Plans, approves exactly, revalidates, swaps, and checks the received amount against the quote.
+  const swap = async (from: string, tokenIn: string, tokenOut: string, amountIn: bigint, pick: (r: UnifiedRoute) => boolean, extra: string[] = []) => {
+    const now = await nowTs();
+    const routes = await bestRoute([], [], tokenIn, tokenOut, amountIn, forkReaders, venue.chainId, extra, [venue]);
+    const top = routes.find(pick);
+    expect(top?.planner.kind).toBe("solidly");
+    if (!top || top.planner.kind !== "solidly") throw new Error("route not found");
+    const plan = await buildSolidlySwapPlan({ venue, routes: top.planner.routes, amountIn, slippageBps: 50, recipient: from, nowSeconds: now, readers: forkReaders });
+    expect(plan.expectedOut).toBe(top.amountOut);
+    expect(plan.chainId).toBe(venue.chainId);
+    const before = await read(tokenOut, ERC20.encodeFunctionData("balanceOf", [from]));
+    expect((await sendTx(from, plan.approval.token, ERC20.encodeFunctionData("approve", [plan.approval.spender, plan.approval.amount]))).status).toBe("0x1");
+    await revalidateSolidlySwapPlan(plan, forkReaders, now);
+    expect((await sendTx(from, plan.swap.to, plan.swap.data)).status).toBe("0x1");
+    expect(await read(tokenOut, ERC20.encodeFunctionData("balanceOf", [from])) - before).toBe(plan.expectedOut);
+    expect(await read(tokenIn, ERC20.encodeFunctionData("allowance", [from, plan.approval.spender]))).toBe(0n);
+    return plan;
+  };
+
+  beforeAll(async () => {
+    proc = spawn(ANVIL, ["--fork-url", forkUrl, "--port", String(port), "--silent"], { stdio: "ignore" });
+    for (let i = 0; i < 150; i++) { try { await rpcCall("eth_blockNumber"); return; } catch { await new Promise(r => setTimeout(r, 300)); } }
+    throw new Error("anvil did not start");
+  }, 90_000);
+  afterAll(() => { proc?.kill("SIGTERM"); });
+
+  it("swaps WETH for USDC through a volatile pool and receives exactly the quote", async () => {
+    expect(await forkReaders.chainId(venue.rpcs)).toBe(venue.chainId);
+    const [from] = await rpcCall("eth_accounts") as string[];
+    expect((await sendTx(from, weth, ERC20.encodeFunctionData("deposit"), 10n ** 17n)).status).toBe("0x1");
+    const plan = await swap(from, weth, usdc, 10n ** 16n, r => r.id === `solidly:${venueId}:v`);
+    expect(plan.route.legs[0].stable).toBe(false);
+    expect(plan.swap.to).toBe(venue.router);
+  }, 180_000);
+
+  it("swaps USDC through a stable pool and receives exactly the quote", async () => {
+    const [from] = await rpcCall("eth_accounts") as string[];
+    expect((await sendTx(from, weth, ERC20.encodeFunctionData("deposit"), 10n ** 17n)).status).toBe("0x1");
+    await swap(from, weth, usdc, 10n ** 16n, r => r.id === `solidly:${venueId}:v`);
+    const plan = await swap(from, usdc, stableOut, 5_000_000n, r => r.id === `solidly:${venueId}:s`);
+    expect(plan.route.legs[0].stable).toBe(true);
+  }, 180_000);
+
+  it("swaps two hops (volatile then stable) through the router and receives exactly the quote", async () => {
+    const [from] = await rpcCall("eth_accounts") as string[];
+    expect((await sendTx(from, weth, ERC20.encodeFunctionData("deposit"), 10n ** 17n)).status).toBe("0x1");
+    const plan = await swap(from, weth, stableOut, 10n ** 16n, r => r.hops === 2 && r.planner.kind === "solidly" && r.planner.routes.map(l => l.stable).join() === "false,true", [usdc]);
+    expect(plan.route.path.map(t => t.toLowerCase())).toEqual([weth, usdc, stableOut].map(t => t.toLowerCase()));
+  }, 180_000);
+
+  it("swaps through a Slipstream pool and receives exactly the quote", async () => {
+    const [from] = await rpcCall("eth_accounts") as string[];
+    expect((await sendTx(from, weth, ERC20.encodeFunctionData("deposit"), 10n ** 17n)).status).toBe("0x1");
+    const plan = await swap(from, weth, usdc, 10n ** 16n, r => r.id === `solidly:${venueId}:cl100`);
+    expect(plan.route.legs[0].tickSpacing).toBe(100);
+    expect(plan.swap.to).toBe(venue.slipstream!.swapRouter);
   }, 180_000);
 });
