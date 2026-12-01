@@ -215,6 +215,19 @@ describe("rankCandidates: amount and time", () => {
   });
 });
 
+describe("atomicBatch", () => {
+  it("counts one signature for a step that needs an approval when the wallet batches", async () => {
+    const plain = await planCrosschain(base());
+    const batched = await planCrosschain(base({ atomicBatch: true }));
+    expect(plain.candidates.length).toBe(batched.candidates.length);
+    for (let i = 0; i < plain.candidates.length; i++) {
+      const approvalSteps = plain.candidates[i].steps.filter(s => s.approvals > 0).length;
+      expect(plain.candidates[i].signatures.total - batched.candidates[i].signatures.total).toBe(approvalSteps);
+    }
+    expect(batched.candidates.every(c => c.steps.every(s => s.signatures <= 1))).toBe(true);
+  });
+});
+
 describe("practicalCandidates", () => {
   const mk = (id: string, estimatedSeconds: number) => ({ id, estimatedSeconds }) as unknown as CrosschainCandidate;
   const plan = (...c: CrosschainCandidate[]) => ({ request: {}, candidates: c, rejections: [] }) as unknown as CrosschainPlan;

@@ -181,6 +181,8 @@ export type PlanCrosschainInput = {
    * the live API); an unavailable quote rejects the Across candidate with ACROSS_FEE_UNAVAILABLE.
    */
   across?: { quote?: AcrossQuoteReader };
+  /** The wallet sends approve + action as one atomic request (EIP-5792), so a step that needs an approval costs one signature, not two. */
+  atomicBatch?: boolean;
 };
 
 /**
@@ -191,6 +193,7 @@ export type PlanCrosschainInput = {
 export async function planCrosschain(input: PlanCrosschainInput): Promise<CrosschainPlan> {
   const { from, to, v2Markets, v3Venues, readers } = input;
   const slippageBps = input.slippageBps ?? CROSSCHAIN_DEFAULT_SLIPPAGE_BPS;
+  const approvalStepSignatures = input.atomicBatch ? 1 : 2;
   checkSlippage(slippageBps);
   if (typeof from.amount !== "bigint" || from.amount <= 0n || !Number.isSafeInteger(from.chainId) || !Number.isSafeInteger(to.chainId) || !Number.isSafeInteger(input.nowSeconds) || input.nowSeconds <= 0) bad();
   const tokenIn = norm(from.token), tokenOut = norm(to.token), recipient = norm(input.recipient), account = norm(input.account ?? input.recipient);
@@ -243,7 +246,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
       const expectedOut = route.amountOut, minOut = applySlippage(expectedOut, slippageBps);
       out.push(candidate({
         id: `swap:${route.id}`, kind: "swap", speed: null, sourceRoute: route, destinationRoute: null,
-        steps: [{ kind: "swap", chainId: from.chainId, approvals: 1, signatures: 2 }],
+        steps: [{ kind: "swap", chainId: from.chainId, approvals: 1, signatures: approvalStepSignatures }],
         estimatedSeconds: CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap,
         stages: { sourceSwap: { amountIn: from.amount, expectedOut, minOut }, burn: null, destinationSwap: null },
         expectedOut, minOut,
@@ -312,9 +315,9 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
       if (srcUsdcGas !== null && dstUsdcGas !== null) inTokenOut = ((srcUsdcGas + dstUsdcGas) * expectedOut) / expectedMinted;
     }
     const steps: CrosschainStepSummary[] = [];
-    if (sourceRoute) steps.push({ kind: "source-swap", chainId: src.chainId, approvals: 1, signatures: 2 });
-    steps.push({ kind: "burn", chainId: src.chainId, approvals: 1, signatures: 2 }, { kind: "attestation", chainId: src.chainId, approvals: 0, signatures: 0 }, { kind: "mint", chainId: dst.chainId, approvals: 0, signatures: 1 });
-    if (destinationRoute) steps.push({ kind: "destination-swap", chainId: dst.chainId, approvals: 1, signatures: 2 });
+    if (sourceRoute) steps.push({ kind: "source-swap", chainId: src.chainId, approvals: 1, signatures: approvalStepSignatures });
+    steps.push({ kind: "burn", chainId: src.chainId, approvals: 1, signatures: approvalStepSignatures }, { kind: "attestation", chainId: src.chainId, approvals: 0, signatures: 0 }, { kind: "mint", chainId: dst.chainId, approvals: 0, signatures: 1 });
+    if (destinationRoute) steps.push({ kind: "destination-swap", chainId: dst.chainId, approvals: 1, signatures: approvalStepSignatures });
     out.push(candidate({
       id: `xc:${speed}:${sourceRoute?.id ?? "usdc"}>${destinationRoute?.id ?? "usdc"}`, kind: "bridge", speed, sourceRoute, destinationRoute, steps,
       estimatedSeconds: CROSSCHAIN_TIME_ESTIMATE_SECONDS[speed] + CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap * ((sourceRoute ? 1 : 0) + (destinationRoute ? 1 : 0)),
@@ -390,9 +393,9 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
         if (srcInBridge !== null && dstInOut !== null) inTokenOut = (srcInBridge * expectedOut) / outputExpected + dstInOut;
       }
       const steps: CrosschainStepSummary[] = [];
-      if (sourceRoute) steps.push({ kind: "source-swap", chainId: a.chainId, approvals: 1, signatures: 2 });
-      steps.push({ kind: "across-deposit", chainId: a.chainId, approvals: 1, signatures: 2 }, { kind: "across-fill", chainId: b.chainId, approvals: 0, signatures: 0 });
-      if (destinationRoute) steps.push({ kind: "destination-swap", chainId: b.chainId, approvals: 1, signatures: 2 });
+      if (sourceRoute) steps.push({ kind: "source-swap", chainId: a.chainId, approvals: 1, signatures: approvalStepSignatures });
+      steps.push({ kind: "across-deposit", chainId: a.chainId, approvals: 1, signatures: approvalStepSignatures }, { kind: "across-fill", chainId: b.chainId, approvals: 0, signatures: 0 });
+      if (destinationRoute) steps.push({ kind: "destination-swap", chainId: b.chainId, approvals: 1, signatures: approvalStepSignatures });
       out.push(candidate({
         id: `ac:${asset.toLowerCase()}:${sourceRoute?.id ?? "direct"}>${destinationRoute?.id ?? "direct"}`, kind: "across", speed: null, sourceRoute, destinationRoute, steps,
         estimatedSeconds: Math.max(5, quote.estimatedFillTimeSec) + CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap * ((sourceRoute ? 1 : 0) + (destinationRoute ? 1 : 0)),
