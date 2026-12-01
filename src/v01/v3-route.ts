@@ -1,5 +1,6 @@
 import { Interface, getAddress, keccak256, solidityPacked, toUtf8Bytes } from "ethers";
 import { assertDistinctPublicRpcEndpoints } from "../release/evm-json-rpc-reader";
+import { isRpcReadFailure } from "./price-history";
 import type { V2MarketSpec } from "./uniswap-v2-market";
 import { quoteSolidlyVenues, type SolidlyLeg, type SolidlyRouteQuote, type SolidlyVenueSpec } from "./solidly-route";
 import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, bestV2Route, readV2PairState, type V2Readers, type V2RouteQuote } from "./v2-route";
@@ -295,7 +296,24 @@ export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute
  * venue, path and fees. A venue whose reads fail or disagree is left out, never guessed.
  * Two-hop V3 paths go through the tokens the chain's V2 markets mention (and `extraIntermediates`).
  */
+/**
+ * Every route on the lists, best first. A venue whose reads fail is left out rather than failing the
+ * list, but a read that failed once (a busy or slow host) would make the answer change from one
+ * search to the next: when any read fails, the whole search runs once more, and only a venue that
+ * fails both times is left out.
+ */
 export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = []): Promise<UnifiedRoute[]> {
+  for (let attempt = 0; ; attempt++) {
+    let failed = false;
+    const watch = <R>(read: Promise<R>): Promise<R> => read.catch(error => { if (isRpcReadFailure(error)) failed = true; throw error; });
+    const watched: V2Readers = { ...readers, chainId: rpcs => watch(readers.chainId(rpcs)), head: rpcs => watch(readers.head(rpcs)), call: (rpcs, to, data, block) => watch(readers.call(rpcs, to, data, block)) };
+    const routes = await bestRouteOnce(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, watched, chainId, extraIntermediates, solidlyVenues);
+    if (!failed) return routes;
+    if (attempt >= 1) return routes;
+  }
+}
+
+async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[], solidlyVenues: readonly SolidlyVenueSpec[]): Promise<UnifiedRoute[]> {
   if (typeof amountIn !== "bigint" || amountIn <= 0n) throw new Error("V3_AMOUNT_INVALID");
   const a = normalize(tokenIn), b = normalize(tokenOut);
   if (a === b) throw new Error("V3_ROUTE_INVALID");

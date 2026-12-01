@@ -264,7 +264,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   const srcSwap = tokenIn !== srcUsdc, dstSwap = tokenOut !== dstUsdc;
   if ((srcSwap && !V2_EXECUTION_CHAIN_IDS.includes(src.chainId)) || (dstSwap && !V2_EXECUTION_CHAIN_IDS.includes(dst.chainId))) return refuse("CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED");
 
-  try { await Promise.all([verifyCctpChain(src, readers), verifyCctpChain(dst, readers)]); } catch { return refuse("CROSSCHAIN_IDENTITY_FAILED"); }
+  try { await twice(() => Promise.all([verifyCctpChain(src, readers), verifyCctpChain(dst, readers)])); } catch { return refuse("CROSSCHAIN_IDENTITY_FAILED"); }
   let fees: CctpFees;
   try { fees = typeof input.fees === "function" ? await input.fees(src, dst) : input.fees ?? await readCctpFees(src, dst); } catch { return refuse("CROSSCHAIN_FEE_UNAVAILABLE"); }
   if (fees.sourceDomain !== src.domain || fees.destinationDomain !== dst.domain) return refuse("CROSSCHAIN_FEE_UNAVAILABLE");
@@ -336,7 +336,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     const a = ACROSS_CHAINS[from.chainId], b = ACROSS_CHAINS[to.chainId];
     const refuse = (code: CrosschainReasonCode, asset?: AcrossAsset) => { rejections.push({ code, provider: "across", ...(asset ? { asset } : {}) }); };
     if (!a || !b) return refuse("CROSSCHAIN_BRIDGE_UNSUPPORTED");
-    try { await Promise.all([verifyAcrossChain(a, readers), verifyAcrossChain(b, readers)]); } catch { return refuse("CROSSCHAIN_IDENTITY_FAILED"); }
+    try { await twice(() => Promise.all([verifyAcrossChain(a, readers), verifyAcrossChain(b, readers)])); } catch { return refuse("CROSSCHAIN_IDENTITY_FAILED"); }
     const readQuote = options.quote ?? liveAcrossQuoteReader();
     const srcGasPrice = await gasWeiOf(a.chainId, a.rpcs), dstGasPrice = await gasWeiOf(b.chainId, b.rpcs);
     for (const asset of ["WETH", "USDC"] as const) {
@@ -451,6 +451,9 @@ export function rankCandidates(list: readonly CrosschainCandidate[]): Crosschain
   return [lead, ...sorted.filter(c => c !== lead)];
 }
 const rank = rankCandidates;
+
+/** Runs a check once more when it fails: a busy host must not drop a bridge from one search and not the next. A real mismatch fails both times. */
+const twice = async <T>(check: () => Promise<T>): Promise<T> => { try { return await check(); } catch { return await check(); } };
 
 /** A route that lands within this many seconds is practical; CCTP standard (about 20 minutes) is not. */
 export const CROSSCHAIN_PRACTICAL_SECONDS = 300;

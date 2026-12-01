@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { noteRpcBusy, agreedAnswers, SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
+import { agreedCall, noteRpcBusy, agreedAnswers, SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
 
 const AMBR = "0x5e3b07b3D6c6A8F77803735cE7c2D0e86Bb7079D";
 const JADE = "0xccdC2882207e499dB5a881E2f52EFf058D545E3f";
@@ -79,6 +79,13 @@ describe("agreedAnswers", () => {
     const read = async (e: string, spareLeft: boolean) => { calls.push(e + (spareLeft ? "" : "!")); if (e === h[2]) throw new Error("429"); if (e === h[1] && spareLeft) throw new Error("timeout"); return "0x1"; };
     expect(await agreedAnswers(h, read, v => v)).toEqual(["0x1", "0x1"]);
     expect(calls).toContain(h[1] + "!");
+  });
+  it("treats two reverts as an agreed revert, and a revert against a value as divergence", async () => {
+    const revert = () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: 3, message: "execution reverted" } }), { status: 200 });
+    const value = () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x01" }), { status: 200 });
+    const hosts = ["https://rv-a.example/", "https://rv-b.example/"];
+    await expect(agreedCall(hosts, "0x" + "11".repeat(20), "0x", 1, (async () => revert()) as typeof fetch)).rejects.toThrow("V01_PRICE_RPC_REVERTED");
+    await expect(agreedCall(hosts, "0x" + "11".repeat(20), "0x", 1, (async (url: string) => (url === hosts[0] ? revert() : value())) as typeof fetch)).rejects.toThrow("V01_PRICE_RPC_DIVERGENCE");
   });
   it("still asks a busy host when it is needed for two answers", async () => {
     const h = ["https://busy-d.example/", "https://busy-e.example/"];

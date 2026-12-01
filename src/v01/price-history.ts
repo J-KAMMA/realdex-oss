@@ -66,6 +66,7 @@ export async function rpc(endpoint: string, method: string, params: unknown[], f
   for (let attempt = 0; ; attempt++) {
     try { return await rpcOnce(endpoint, method, params, fetchImpl); }
     catch (error) {
+      if (error instanceof RevertedRpcError) throw error;
       if (!(error instanceof TransientRpcError) || attempt >= retries) throw new Error("V01_PRICE_RPC_FAILED");
       await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
     }
@@ -73,6 +74,11 @@ export async function rpc(endpoint: string, method: string, params: unknown[], f
 }
 
 class TransientRpcError extends Error {}
+/** The node ran the call and it reverted: an answer about the chain, unlike a failed read. */
+class RevertedRpcError extends Error { constructor() { super("V01_PRICE_RPC_REVERTED"); } }
+const isRevert = (error: unknown): boolean => { const e = error as { code?: unknown; message?: unknown } | null; return !!e && typeof e === "object" && (e.code === 3 || /revert/i.test(String(e.message ?? ""))); };
+/** A read that could not be made or agreed on (as opposed to a call that reverted, or a value that was read). */
+export const isRpcReadFailure = (error: unknown): boolean => error instanceof Error && (error.message === "V01_PRICE_RPC_FAILED" || error.message === "V01_PRICE_RPC_DIVERGENCE");
 
 /** A host that answered 429 or 5xx is asked last for this long, so a listed spare answers first. */
 export const RPC_BUSY_COOLDOWN_MS = 60_000;
@@ -90,9 +96,11 @@ async function rpcOnce(endpoint: string, method: string, params: unknown[], fetc
     const text = await response.text();
     if (!response.ok || text.length > MAX_RESPONSE_BYTES) throw new Error("V01_PRICE_RPC_FAILED");
     const body = JSON.parse(text) as { result?: unknown; error?: unknown };
+    if (body.error !== undefined && isRevert(body.error)) throw new RevertedRpcError();
     if (body.error !== undefined || body.result === undefined) throw new Error("V01_PRICE_RPC_FAILED");
     return body.result;
   } catch (error) {
+    if (error instanceof RevertedRpcError) throw error;
     if (error instanceof TransientRpcError || (error as Error)?.name === "AbortError" || error instanceof TypeError) throw new TransientRpcError("V01_PRICE_RPC_BUSY");
     throw new Error("V01_PRICE_RPC_FAILED");
   } finally { clearTimeout(timer); }
@@ -164,21 +172,26 @@ export async function agreedAnswers<T>(endpoints: readonly string[], read: (endp
   const order = [...endpoints.filter(e => !rpcBusy(e, now)), ...endpoints.filter(e => rpcBusy(e, now))];
   const answers: T[] = [];
   const answered = new Set<string>();
+  let reverts = 0;
   let next = 0;
   // First pass: a host that fails gives way to the next listed one at once.
   await Promise.all(Array.from({ length: need }, async () => {
-    while (next < order.length) {
+    while (next < endpoints.length && answers.length + reverts < need) {
       const endpoint = order[next++];
-      try { answers.push(await read(endpoint, next < order.length)); answered.add(endpoint); return; } catch { /* the next listed host stands in */ }
+      try { answers.push(await read(endpoint, next < order.length)); answered.add(endpoint); return; }
+      catch (error) { if (error instanceof RevertedRpcError) { reverts++; answered.add(endpoint); return; } /* the next listed host stands in */ }
     }
   }));
   // Second pass, only when the first fell short: each remaining host again, with the usual retries.
   for (const endpoint of order) {
-    if (answers.length >= need) break;
+    if (answers.length + reverts >= need) break;
     if (answered.has(endpoint)) continue;
-    try { answers.push(await read(endpoint, false)); answered.add(endpoint); } catch { /* fails closed below */ }
+    try { answers.push(await read(endpoint, false)); answered.add(endpoint); }
+    catch (error) { if (error instanceof RevertedRpcError) { reverts++; answered.add(endpoint); } /* else fails closed below */ }
   }
-  if (answers.length < need) throw new Error("V01_PRICE_RPC_FAILED");
+  if (answers.length + reverts < need) throw new Error("V01_PRICE_RPC_FAILED");
+  if (reverts && answers.length) throw new Error("V01_PRICE_RPC_DIVERGENCE");
+  if (reverts) throw new RevertedRpcError();
   if (answers.some(answer => key(answer) !== key(answers[0]))) throw new Error("V01_PRICE_RPC_DIVERGENCE");
   return answers;
 }

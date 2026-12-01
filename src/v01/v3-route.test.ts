@@ -328,6 +328,15 @@ describe("bestRoute", () => {
     const plan = await direct(readers, { venue: venues.find(v => v.id === hint.venueId), path: hint.path, fees: hint.fees });
     expect(plan.expectedOut).toBe(second[0].amountOut);
   });
+  it("asks again when a read fails once, so a passing hiccup does not change the answer", async () => {
+    const steady = await run(sim(standard()).readers);
+    const base = sim(standard()).readers;
+    let failures = 0;
+    const hiccup: typeof base = { ...base, call: async (rpcs, to, data, block) => { if (failures < 1) { failures++; throw new Error("V01_PRICE_RPC_FAILED"); } return base.call(rpcs, to, data, block); } };
+    const again = await run(hiccup);
+    expect(failures).toBe(1);
+    expect(again.map(r => [r.id, r.amountOut])).toEqual(steady.map(r => [r.id, r.amountOut]));
+  });
   it("drops a V3 venue whose reads fail or disagree and keeps the V2 route", async () => {
     for (const over of [{ failV3: true }, { diverge: true }, { swapToken0: true }] as Partial<Sim>[]) {
       const routes = await run(sim(standard(), over).readers);
