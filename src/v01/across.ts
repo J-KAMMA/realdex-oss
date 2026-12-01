@@ -132,11 +132,11 @@ export async function verifyAcrossChain(target: AcrossChain, readers: V2Readers)
     const block = await readers.head([...c.rpcs]);
     const read = (to: string, data: string) => readers.call([...c.rpcs], to, data, block);
     const tokens = (Object.entries(c.tokens) as [AcrossAsset, string][]);
-    const [poolChain, wrapped, now, quoteBuffer, fillBuffer, ...decimals] = await Promise.all([
-      read(c.spokePool, ACROSS_SELECTORS.chainId), read(c.spokePool, ACROSS_SELECTORS.wrappedNativeToken), read(c.spokePool, ACROSS_SELECTORS.getCurrentTime),
-      read(c.spokePool, ACROSS_SELECTORS.depositQuoteTimeBuffer), read(c.spokePool, ACROSS_SELECTORS.fillDeadlineBuffer),
-      ...tokens.map(([, address]) => read(address, DECIMALS)),
-    ]);
+    // One read at a time: free public hosts rate-limit bursts, and a burst here would fail closed for no reason.
+    const results: string[] = [];
+    for (const [to, data] of [[c.spokePool, ACROSS_SELECTORS.chainId], [c.spokePool, ACROSS_SELECTORS.wrappedNativeToken], [c.spokePool, ACROSS_SELECTORS.getCurrentTime],
+      [c.spokePool, ACROSS_SELECTORS.depositQuoteTimeBuffer], [c.spokePool, ACROSS_SELECTORS.fillDeadlineBuffer], ...tokens.map(([, address]) => [address, DECIMALS])] as [string, string][]) results.push(await read(to, data));
+    const [poolChain, wrapped, now, quoteBuffer, fillBuffer, ...decimals] = results;
     if (wordNumber(poolChain) !== BigInt(c.chainId)) throw new Error("ACROSS_IDENTITY_MISMATCH");
     if (fromWord(wrapped) !== lower(c.wrappedNative)) throw new Error("ACROSS_IDENTITY_MISMATCH");
     tokens.forEach(([asset], i) => { if (wordNumber(decimals[i]) !== BigInt(ACROSS_ASSET_DECIMALS[asset])) throw new Error("ACROSS_IDENTITY_MISMATCH"); });
