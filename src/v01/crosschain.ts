@@ -1,5 +1,5 @@
 import { Interface, getAddress, id } from "ethers";
-import { rpc } from "./price-history";
+import { agreedAnswers, rpc } from "./price-history";
 import {
   CCTP_V2_CHAINS, buildCctpBurnPlan, buildCctpMintPlan, cctpMaxFee, readCctpFees, verifyCctpChain,
   type CctpAttestation, type CctpBurnPlan, type CctpFees, type CctpMintPlan, type CctpSpeed, type CctpV2Chain,
@@ -127,11 +127,11 @@ export type CrosschainPlan = { request: CrosschainRequest; candidates: Crosschai
 /** Reads the chain's gas price in wei from every host; the caller decides how to treat disagreement. */
 export type GasPriceReader = (rpcs: readonly string[]) => Promise<bigint>;
 
-/** eth_gasPrice from every listed host (at least two). Hosts further apart than CROSSCHAIN_GAS_DIVERGENCE_FACTOR throw; otherwise the highest answer is used. */
+/** eth_gasPrice from two listed hosts (a spare stands in for a busy one). Answers further apart than CROSSCHAIN_GAS_DIVERGENCE_FACTOR throw; otherwise the highest is used. */
 export function liveGasPriceReader(fetchImpl: typeof fetch = fetch): GasPriceReader {
   return async rpcs => {
     if (rpcs.length < 2) throw new Error("CROSSCHAIN_GAS_UNAVAILABLE");
-    const prices = await Promise.all(rpcs.map(async endpoint => { const v = await rpc(endpoint, "eth_gasPrice", [], fetchImpl); if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error("CROSSCHAIN_GAS_UNAVAILABLE"); return BigInt(v); }));
+    const prices = await agreedAnswers(rpcs, async endpoint => { const v = await rpc(endpoint, "eth_gasPrice", [], fetchImpl); if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error("CROSSCHAIN_GAS_UNAVAILABLE"); return BigInt(v); }, () => "").catch(() => { throw new Error("CROSSCHAIN_GAS_UNAVAILABLE"); });
     const max = prices.reduce((a, b) => (b > a ? b : a)), min = prices.reduce((a, b) => (b < a ? b : a));
     if (min <= 0n || max > min * CROSSCHAIN_GAS_DIVERGENCE_FACTOR) throw new Error("CROSSCHAIN_GAS_UNAVAILABLE");
     return max;

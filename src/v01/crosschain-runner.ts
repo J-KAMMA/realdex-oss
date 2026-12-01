@@ -1,5 +1,5 @@
 import { getAddress, id } from "ethers";
-import { rpc } from "./price-history";
+import { agreedAnswers, rpc } from "./price-history";
 import {
   ACROSS_CHAINS, acrossRelayDataFromRecord, acrossRelayHash, parseAcrossDeposit, readAcrossFill, liveAcrossQuoteReader,
   type AcrossDepositPlan, type AcrossQuoteReader, type AcrossStateRecord,
@@ -42,7 +42,7 @@ export type RunnerStatus = (code: RunnerStatusCode, detail: { index: number; kin
 export function liveReceiptReader(fetchImpl: typeof fetch = fetch): RunnerReaders["receipt"] {
   return async (rpcs, txHash) => {
     if (rpcs.length < 2 || !/^0x[0-9a-f]{64}$/i.test(txHash)) throw new Error("CROSSCHAIN_RECEIPT_UNAVAILABLE");
-    const all = await Promise.all(rpcs.map(async e => rpc(e, "eth_getTransactionReceipt", [txHash], fetchImpl) as Promise<null | { status?: string; blockHash?: string; logs?: ReceiptLog[] }>));
+    const all = await agreedAnswers(rpcs, async e => rpc(e, "eth_getTransactionReceipt", [txHash], fetchImpl) as Promise<null | { status?: string; blockHash?: string; logs?: ReceiptLog[] }>, () => "");
     if (all.some(r => r === null || r === undefined)) return null;
     const rs = all as { status?: string; blockHash?: string; logs?: ReceiptLog[] }[];
     if (rs.some(r => r.status !== rs[0].status || (r.blockHash ?? "").toLowerCase() !== (rs[0].blockHash ?? "").toLowerCase() || typeof r.blockHash !== "string" || !Array.isArray(r.logs))) throw new Error("CROSSCHAIN_RECEIPT_DIVERGENCE");

@@ -57,7 +57,7 @@ describe("CCTP V2 chain table", () => {
     expect(Object.fromEntries(domains)).toEqual({ 1: 0, 10: 2, 130: 10, 137: 7, 143: 15, 146: 13, 480: 14, 999: 19, 1329: 16, 8453: 6, 42161: 3, 43114: 1, 59144: 11 });
     expect(BASE.irisHost).toBe("https://iris-api.circle.com");
     expect(ARB_SEPOLIA.irisHost).toBe("https://iris-api-sandbox.circle.com");
-    for (const c of Object.values(CCTP_V2_CHAINS)) expect(new Set(c.rpcs).size).toBe(2);
+    for (const c of Object.values(CCTP_V2_CHAINS)) { expect(new Set(c.rpcs).size).toBe(c.rpcs.length); expect(c.rpcs.length).toBeGreaterThanOrEqual(2); expect(c.rpcs.length).toBeLessThanOrEqual(4); }
     for (const c of Object.values(CCTP_V2_CHAINS).filter(x => x.network === "mainnet")) {
       expect(c.tokenMessenger).toBe("0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d");
       expect(c.messageTransmitter).toBe("0x81D40F21F12A8F0E3252Bccb954D722d4c464B64");
@@ -65,7 +65,7 @@ describe("CCTP V2 chain table", () => {
     }
     const all = Object.values(CCTP_V2_CHAINS);
     expect(new Set(all.map(c => c.rpcs[0])).size).toBe(all.length); // the readers' test double finds a chain by its first host
-    expect(new Set(all.flatMap(c => c.rpcs)).size).toBe(all.length * 2);
+    expect(new Set(all.flatMap(c => c.rpcs)).size).toBe(all.reduce((n, c) => n + c.rpcs.length, 0)); // no host serves two chains
     expect(new Set(all.filter(c => c.network === "mainnet").map(c => c.domain)).size).toBe(13);
   });
 });

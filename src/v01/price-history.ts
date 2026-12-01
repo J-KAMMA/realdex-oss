@@ -144,11 +144,35 @@ export async function readAgreedLogs(input: { endpoints: readonly string[]; addr
   return { endpoints, logs: agreedLogs(sets), head, headTime: Number(BigInt(block.timestamp)), fromBlock };
 }
 
-/** eth_call at a fixed block on every host; the answers must be byte-identical. */
+/**
+ * Two answers that agree (every host's, when fewer than two are listed). The first two listed hosts
+ * are asked; a host that fails or answers malformed is replaced by the next listed one, so a third
+ * host is a spare for a busy one, never a tie-breaker: any two answers that differ fail closed.
+ */
+export async function agreedAnswers<T>(endpoints: readonly string[], read: (endpoint: string) => Promise<T>, key: (value: T) => string): Promise<T[]> {
+  const need = Math.min(2, endpoints.length);
+  if (need === 0) throw new Error("V01_PRICE_RPC_FAILED");
+  const answers: T[] = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: need }, async () => {
+    while (next < endpoints.length) {
+      const endpoint = endpoints[next++];
+      try { answers.push(await read(endpoint)); return; } catch { /* the next listed host stands in */ }
+    }
+  }));
+  if (answers.length < need) throw new Error("V01_PRICE_RPC_FAILED");
+  if (answers.some(answer => key(answer) !== key(answers[0]))) throw new Error("V01_PRICE_RPC_DIVERGENCE");
+  return answers;
+}
+
+/** eth_call at a fixed block; two hosts' answers must be byte-identical. */
 export async function agreedCall(endpoints: readonly string[], to: string, data: string, block: number, fetchImpl: typeof fetch = fetch): Promise<string> {
-  const results = await Promise.all(endpoints.map(endpoint => rpc(endpoint, "eth_call", [{ to, data }, hex(block)], fetchImpl)));
-  if (results.some(value => typeof value !== "string" || !/^0x[0-9a-f]*$/i.test(value) || value.toLowerCase() !== String(results[0]).toLowerCase())) throw new Error("V01_PRICE_RPC_DIVERGENCE");
-  return (results[0] as string).toLowerCase();
+  const [answer] = await agreedAnswers(endpoints, async endpoint => {
+    const value = await rpc(endpoint, "eth_call", [{ to, data }, hex(block)], fetchImpl);
+    if (typeof value !== "string" || !/^0x[0-9a-f]*$/i.test(value)) throw new Error("V01_PRICE_RPC_FAILED");
+    return value.toLowerCase();
+  }, value => value);
+  return answer;
 }
 
 /** Reads recent Swap events from two independent public RPC hosts and prices them in JADE per AMBR. */

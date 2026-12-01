@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
+import { agreedAnswers, SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
 
 const AMBR = "0x5e3b07b3D6c6A8F77803735cE7c2D0e86Bb7079D";
 const JADE = "0xccdC2882207e499dB5a881E2f52EFf058D545E3f";
@@ -62,5 +62,28 @@ describe("v0.1 price history", () => {
     expect(same.trades).toHaveLength(1);
     expect(same.lastPrice).toBe(2);
     expect(calls).toBeGreaterThan(0);
+  });
+});
+
+describe("agreedAnswers", () => {
+  const hosts = ["https://a.example/", "https://b.example/", "https://c.example/"];
+  const from = (answers: Record<string, string | Error>) => { const asked: string[] = []; return { asked, read: async (h: string) => { asked.push(h); const a = answers[h]; if (a instanceof Error) throw a; return a; } }; };
+  it("asks only the first two hosts when both answer alike", async () => {
+    const r = from({ [hosts[0]]: "0x1", [hosts[1]]: "0x1", [hosts[2]]: "0x1" });
+    expect(await agreedAnswers(hosts, r.read, v => v)).toEqual(["0x1", "0x1"]);
+    expect(r.asked.sort()).toEqual([hosts[0], hosts[1]]);
+  });
+  it("lets the spare stand in for a busy host", async () => {
+    const r = from({ [hosts[0]]: "0x1", [hosts[1]]: new Error("429"), [hosts[2]]: "0x1" });
+    expect(await agreedAnswers(hosts, r.read, v => v)).toEqual(["0x1", "0x1"]);
+  });
+  it("fails closed when two answers differ, even with a spare that agrees with one of them", async () => {
+    await expect(agreedAnswers(hosts, from({ [hosts[0]]: "0x1", [hosts[1]]: "0x2", [hosts[2]]: "0x1" }).read, v => v)).rejects.toThrow("V01_PRICE_RPC_DIVERGENCE");
+    await expect(agreedAnswers(hosts, from({ [hosts[0]]: new Error("429"), [hosts[1]]: "0x2", [hosts[2]]: "0x1" }).read, v => v)).rejects.toThrow("V01_PRICE_RPC_DIVERGENCE");
+  });
+  it("fails closed with fewer than two answers, and needs both hosts of a two-host list", async () => {
+    await expect(agreedAnswers(hosts, from({ [hosts[0]]: "0x1", [hosts[1]]: new Error("429"), [hosts[2]]: new Error("429") }).read, v => v)).rejects.toThrow("V01_PRICE_RPC_FAILED");
+    await expect(agreedAnswers(hosts.slice(0, 2), from({ [hosts[0]]: "0x1", [hosts[1]]: new Error("429") }).read, v => v)).rejects.toThrow("V01_PRICE_RPC_FAILED");
+    await expect(agreedAnswers([], async () => "0x1", v => v)).rejects.toThrow("V01_PRICE_RPC_FAILED");
   });
 });

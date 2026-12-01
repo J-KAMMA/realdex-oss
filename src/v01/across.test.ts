@@ -350,7 +350,7 @@ describe("planCrosschain with Across", () => {
   it("reads each swap quote once per plan, so a host that refuses later reads cannot hide the Across USDC route", async () => {
     const sim = newSim(), inner = readersFor(sim), basePair = lc(POOLS[0].market.pair);
     let reserveReads = 0;
-    const readers: RunnerReaders = { ...inner, call: async (rpcs, to, data) => { if (lc(to) === basePair && data === "0x0902f1ac" && ++reserveReads > 1) throw new Error("429"); return inner.call(rpcs, to, data); } };
+    const readers: RunnerReaders = { ...inner, call: async (rpcs, to, data, block) => { if (lc(to) === basePair && data === "0x0902f1ac" && ++reserveReads > 1) throw new Error("429"); return inner.call(rpcs, to, data, block); } };
     const plan = await planCrosschain(baseInput(sim, { readers, to: { chainId: 42161, token: USDC_ARB } }));
     expect(plan.rejections.filter(r => r.provider === "across")).toEqual([]);
     expect(plan.candidates.some(c => c.kind === "across")).toBe(true);

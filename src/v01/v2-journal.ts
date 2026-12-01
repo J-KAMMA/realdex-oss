@@ -157,8 +157,8 @@ export async function refreshV2Entry(entry: V2JournalEntry, rpcCall: V2RpcCall):
   const answers = await Promise.all(entry.rpcs.map(async endpoint => {
     try { return receiptOf(await rpcCall(endpoint, "eth_getTransactionReceipt", [hash]), hash); } catch { return null; }
   }));
-  const first = answers[0];
-  if (!first || answers.some(a => !a || a.blockHash !== first.blockHash || a.status !== first.status)) return entry;
+  const seen = answers.filter((a): a is NonNullable<typeof a> => a !== null), first = seen[0];
+  if (!first || seen.length < Math.min(2, answers.length) || seen.some(a => a.blockHash !== first.blockHash || a.status !== first.status)) return entry;
   const status: V2JournalStatus = first.status === "0x0" ? "failed" : waiting === "approvalHash" ? "approval-confirmed" : "confirmed";
   const stored = updateV2Journal(entry.id, { status });
   return stored ?? { ...entry, status };

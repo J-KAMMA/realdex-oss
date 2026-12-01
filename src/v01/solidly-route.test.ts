@@ -120,7 +120,7 @@ const amountIn = 1_000_000n;
 describe("parseSolidlyVenues", () => {
   it("accepts the example list with Aerodrome and Velodrome", () => {
     expect(venues.map(v => v.id)).toEqual(["base-aerodrome", "op-velodrome"]);
-    expect(venues.every(v => v.slipstream && v.rpcs.length === 2)).toBe(true);
+    expect(venues.every(v => v.slipstream && v.rpcs.length >= 2)).toBe(true);
   });
   const withVenue = (patch: (v: Record<string, any>) => void) => { const copy = JSON.parse(JSON.stringify(venuesExample)); patch(copy.venues[0]); return copy; };
   it("accepts a venue without Slipstream", () => {

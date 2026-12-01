@@ -1,6 +1,6 @@
 import { getAddress, id } from "ethers";
 import { assertDistinctPublicRpcEndpoints } from "../release/evm-json-rpc-reader";
-import { agreedCall, readAgreedLogs, rpc, type AgreedLogWindow, type RawLog, type V01Market, type V01Trade } from "./price-history";
+import { agreedAnswers, agreedCall, readAgreedLogs, rpc, type AgreedLogWindow, type RawLog, type V01Market, type V01Trade } from "./price-history";
 
 // Read-only market view for an existing Uniswap V2-style pair. Nothing here signs,
 // approves or swaps. The market list is the user's own file; the repository ships
@@ -92,7 +92,7 @@ export function v2SpotPrice(reserves: string, market: V2MarketSpec, baseIsToken0
 
 /** Reads the pair's recent trades and spot price after verifying its identity on every host. */
 export async function readV2Market(market: V2MarketSpec, fetchImpl: typeof fetch = fetch): Promise<V01Market> {
-  const chainIds = await Promise.all(market.rpcs.map(endpoint => rpc(endpoint, "eth_chainId", [], fetchImpl)));
+  const chainIds = await agreedAnswers(market.rpcs, endpoint => rpc(endpoint, "eth_chainId", [], fetchImpl), value => String(value)).catch(error => { if ((error as Error).message === "V01_PRICE_RPC_DIVERGENCE") throw new Error("MARKET_CHAIN_MISMATCH"); throw error; });
   if (chainIds.some(value => typeof value !== "string" || BigInt(value) !== BigInt(market.chainId))) throw new Error("MARKET_CHAIN_MISMATCH");
   // Free public hosts often refuse or rate-limit eth_getLogs. Without agreed history the
   // view still shows the agreed spot price, and says that history is unavailable.
@@ -100,7 +100,7 @@ export async function readV2Market(market: V2MarketSpec, fetchImpl: typeof fetch
   try { window = await readAgreedLogs({ endpoints: market.rpcs, address: market.pair, topic: V2_SWAP_TOPIC, fetchImpl }); }
   catch (error) {
     if ((error as Error).message === "V01_PRICE_RPC_DIVERGENCE") throw error;
-    const heads = await Promise.all(market.rpcs.map(async endpoint => Number(BigInt(await rpc(endpoint, "eth_blockNumber", [], fetchImpl) as string))));
+    const heads = await agreedAnswers(market.rpcs, async endpoint => Number(BigInt(await rpc(endpoint, "eth_blockNumber", [], fetchImpl) as string)), () => "");
     const head = Math.min(...heads) - 2;
     window = { endpoints: market.rpcs, logs: [], head, headTime: 0, fromBlock: head };
   }
