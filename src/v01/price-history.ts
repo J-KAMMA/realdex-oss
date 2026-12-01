@@ -60,7 +60,40 @@ export function toCandles(trades: readonly V01Trade[], intervalSeconds: number):
 }
 
 /** One JSON-RPC call: bounded time and size, credential-free, any error fails closed. */
+/**
+ * Reads whose answer cannot change once it is non-zero: eth_chainId, and eth_call to token0(),
+ * token1(), fee(), factory(), decimals(), getPool(a,b,fee) and getPair(a,b). Each host's answer is
+ * kept for an hour (whatever block was asked), so a repeat search skips them; the two-host
+ * agreement still compares the kept answers. A zero answer (no pool yet) is never kept.
+ */
+const STABLE_SELECTORS = new Set(["0x0dfe1681", "0xd21220a7", "0xddca3f43", "0xc45a0155", "0x313ce567", "0x1698ee82", "0xe6a43905"]);
+export const RPC_STABLE_TTL_MS = 3_600_000;
+const STABLE_MAX = 20_000;
+const stableAnswers = new WeakMap<typeof fetch, Map<string, { value: unknown; until: number }>>();
+const stableKey = (endpoint: string, method: string, params: unknown[]): string => {
+  if (method === "eth_chainId") return endpoint + "|chainId";
+  if (method !== "eth_call") return "";
+  const call = params[0] as { to?: unknown; data?: unknown } | undefined;
+  const data = typeof call?.data === "string" ? call.data.toLowerCase() : "";
+  return typeof call?.to === "string" && STABLE_SELECTORS.has(data.slice(0, 10)) ? endpoint + "|" + call.to.toLowerCase() + "|" + data : "";
+};
+
 export async function rpc(endpoint: string, method: string, params: unknown[], fetchImpl: typeof fetch = fetch, retries = 2): Promise<unknown> {
+  const key = stableKey(endpoint, method, params);
+  if (!key) return rpcFresh(endpoint, method, params, fetchImpl, retries);
+  let kept = stableAnswers.get(fetchImpl);
+  if (!kept) stableAnswers.set(fetchImpl, kept = new Map());
+  const hit = kept.get(key);
+  if (hit && hit.until > Date.now()) return hit.value;
+  const value = await rpcFresh(endpoint, method, params, fetchImpl, retries);
+  if (typeof value === "string" && !/^0x0*$/i.test(value)) {
+    if (kept.size >= STABLE_MAX) kept.clear();
+    kept.set(key, { value, until: Date.now() + RPC_STABLE_TTL_MS });
+  }
+  return value;
+}
+
+async function rpcFresh(endpoint: string, method: string, params: unknown[], fetchImpl: typeof fetch, retries: number): Promise<unknown> {
   // Free public hosts answer bursts with 429 or 5xx. Retry those (and network errors)
   // twice with back-off; any other refusal, such as a block-range limit, fails at once.
   for (let attempt = 0; ; attempt++) {

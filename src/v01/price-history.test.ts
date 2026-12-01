@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agreedCall, noteRpcBusy, agreedAnswers, SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
+import { agreedCall, rpc, noteRpcBusy, agreedAnswers, SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
 
 const AMBR = "0x5e3b07b3D6c6A8F77803735cE7c2D0e86Bb7079D";
 const JADE = "0xccdC2882207e499dB5a881E2f52EFf058D545E3f";
@@ -111,5 +111,38 @@ describe("agreedAnswers", () => {
     await expect(agreedAnswers(hosts, from({ [hosts[0]]: "0x1", [hosts[1]]: new Error("429"), [hosts[2]]: new Error("429") }).read, v => v)).rejects.toThrow("V01_PRICE_RPC_FAILED");
     await expect(agreedAnswers(hosts.slice(0, 2), from({ [hosts[0]]: "0x1", [hosts[1]]: new Error("429") }).read, v => v)).rejects.toThrow("V01_PRICE_RPC_FAILED");
     await expect(agreedAnswers([], async () => "0x1", v => v)).rejects.toThrow("V01_PRICE_RPC_FAILED");
+  });
+});
+
+describe("stable reads", () => {
+  const answer = (result: string) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+  it("asks a host once for token0() across blocks, but asks again for a changing read", async () => {
+    let calls = 0;
+    const f = (async () => { calls++; return answer("0x000000000000000000000000833589fcd6edb6e08f4c7c32d4f71b54bda02913"); }) as unknown as typeof fetch;
+    const token0 = { to: "0x1111111111111111111111111111111111111111", data: "0x0dfe1681" };
+    await rpc("https://a.example", "eth_call", [token0, "0x10"], f);
+    await rpc("https://a.example", "eth_call", [token0, "0x11"], f);
+    expect(calls).toBe(1);
+    await rpc("https://b.example", "eth_call", [token0, "0x11"], f);
+    expect(calls).toBe(2);
+    const liquidity = { to: token0.to, data: "0x1a686502" };
+    await rpc("https://a.example", "eth_call", [liquidity, "0x10"], f);
+    await rpc("https://a.example", "eth_call", [liquidity, "0x10"], f);
+    expect(calls).toBe(4);
+  });
+  it("does not keep a zero getPool answer, so a pool created later is found", async () => {
+    let calls = 0;
+    const f = (async () => { calls++; return answer("0x" + "0".repeat(64)); }) as unknown as typeof fetch;
+    const getPool = { to: "0x2222222222222222222222222222222222222222", data: "0x1698ee82" + "0".repeat(192) };
+    await rpc("https://a.example", "eth_call", [getPool, "latest"], f);
+    await rpc("https://a.example", "eth_call", [getPool, "latest"], f);
+    expect(calls).toBe(2);
+  });
+  it("keeps answers apart for different fetch functions", async () => {
+    let calls = 0;
+    const make = () => (async () => { calls++; return answer("0x2105"); }) as unknown as typeof fetch;
+    await rpc("https://a.example", "eth_chainId", [], make());
+    await rpc("https://a.example", "eth_chainId", [], make());
+    expect(calls).toBe(2);
   });
 });
