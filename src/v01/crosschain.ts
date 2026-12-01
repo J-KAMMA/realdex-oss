@@ -131,7 +131,7 @@ export type GasPriceReader = (rpcs: readonly string[]) => Promise<bigint>;
 export function liveGasPriceReader(fetchImpl: typeof fetch = fetch): GasPriceReader {
   return async rpcs => {
     if (rpcs.length < 2) throw new Error("CROSSCHAIN_GAS_UNAVAILABLE");
-    const prices = await agreedAnswers(rpcs, async endpoint => { const v = await rpc(endpoint, "eth_gasPrice", [], fetchImpl); if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error("CROSSCHAIN_GAS_UNAVAILABLE"); return BigInt(v); }, () => "").catch(() => { throw new Error("CROSSCHAIN_GAS_UNAVAILABLE"); });
+    const prices = await agreedAnswers(rpcs, async (endpoint, spareLeft) => { const v = await rpc(endpoint, "eth_gasPrice", [], fetchImpl, spareLeft ? 0 : 2); if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error("CROSSCHAIN_GAS_UNAVAILABLE"); return BigInt(v); }, () => "").catch(() => { throw new Error("CROSSCHAIN_GAS_UNAVAILABLE"); });
     const max = prices.reduce((a, b) => (b > a ? b : a)), min = prices.reduce((a, b) => (b < a ? b : a));
     if (min <= 0n || max > min * CROSSCHAIN_GAS_DIVERGENCE_FACTOR) throw new Error("CROSSCHAIN_GAS_UNAVAILABLE");
     return max;

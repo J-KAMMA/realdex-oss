@@ -60,13 +60,13 @@ export function toCandles(trades: readonly V01Trade[], intervalSeconds: number):
 }
 
 /** One JSON-RPC call: bounded time and size, credential-free, any error fails closed. */
-export async function rpc(endpoint: string, method: string, params: unknown[], fetchImpl: typeof fetch = fetch): Promise<unknown> {
+export async function rpc(endpoint: string, method: string, params: unknown[], fetchImpl: typeof fetch = fetch, retries = 2): Promise<unknown> {
   // Free public hosts answer bursts with 429 or 5xx. Retry those (and network errors)
   // twice with back-off; any other refusal, such as a block-range limit, fails at once.
   for (let attempt = 0; ; attempt++) {
     try { return await rpcOnce(endpoint, method, params, fetchImpl); }
     catch (error) {
-      if (!(error instanceof TransientRpcError) || attempt >= 2) throw new Error("V01_PRICE_RPC_FAILED");
+      if (!(error instanceof TransientRpcError) || attempt >= retries) throw new Error("V01_PRICE_RPC_FAILED");
       await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
     }
   }
@@ -74,12 +74,19 @@ export async function rpc(endpoint: string, method: string, params: unknown[], f
 
 class TransientRpcError extends Error {}
 
+/** A host that answered 429 or 5xx is asked last for this long, so a listed spare answers first. */
+export const RPC_BUSY_COOLDOWN_MS = 60_000;
+const busyUntil = new Map<string, number>();
+/** Records that a host refused a read because it was busy. */
+export const noteRpcBusy = (endpoint: string, now = Date.now()): void => { busyUntil.set(endpoint, now + RPC_BUSY_COOLDOWN_MS); };
+const rpcBusy = (endpoint: string, now = Date.now()): boolean => (busyUntil.get(endpoint) ?? 0) > now;
+
 async function rpcOnce(endpoint: string, method: string, params: unknown[], fetchImpl: typeof fetch): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8_000);
   try {
     const response = await fetchImpl(endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: controller.signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
-    if (response.status === 429 || response.status >= 500) throw new TransientRpcError("V01_PRICE_RPC_BUSY");
+    if (response.status === 429 || response.status >= 500) { noteRpcBusy(endpoint); throw new TransientRpcError("V01_PRICE_RPC_BUSY"); }
     const text = await response.text();
     if (!response.ok || text.length > MAX_RESPONSE_BYTES) throw new Error("V01_PRICE_RPC_FAILED");
     const body = JSON.parse(text) as { result?: unknown; error?: unknown };
@@ -149,17 +156,28 @@ export async function readAgreedLogs(input: { endpoints: readonly string[]; addr
  * are asked; a host that fails or answers malformed is replaced by the next listed one, so a third
  * host is a spare for a busy one, never a tie-breaker: any two answers that differ fail closed.
  */
-export async function agreedAnswers<T>(endpoints: readonly string[], read: (endpoint: string) => Promise<T>, key: (value: T) => string): Promise<T[]> {
+export async function agreedAnswers<T>(endpoints: readonly string[], read: (endpoint: string, spareLeft: boolean) => Promise<T>, key: (value: T) => string): Promise<T[]> {
   const need = Math.min(2, endpoints.length);
   if (need === 0) throw new Error("V01_PRICE_RPC_FAILED");
+  // Hosts that recently answered 429 go last (the order is otherwise kept), so a spare answers instead.
+  const now = Date.now();
+  const order = [...endpoints.filter(e => !rpcBusy(e, now)), ...endpoints.filter(e => rpcBusy(e, now))];
   const answers: T[] = [];
+  const answered = new Set<string>();
   let next = 0;
+  // First pass: a host that fails gives way to the next listed one at once.
   await Promise.all(Array.from({ length: need }, async () => {
-    while (next < endpoints.length) {
-      const endpoint = endpoints[next++];
-      try { answers.push(await read(endpoint)); return; } catch { /* the next listed host stands in */ }
+    while (next < order.length) {
+      const endpoint = order[next++];
+      try { answers.push(await read(endpoint, next < order.length)); answered.add(endpoint); return; } catch { /* the next listed host stands in */ }
     }
   }));
+  // Second pass, only when the first fell short: each remaining host again, with the usual retries.
+  for (const endpoint of order) {
+    if (answers.length >= need) break;
+    if (answered.has(endpoint)) continue;
+    try { answers.push(await read(endpoint, false)); answered.add(endpoint); } catch { /* fails closed below */ }
+  }
   if (answers.length < need) throw new Error("V01_PRICE_RPC_FAILED");
   if (answers.some(answer => key(answer) !== key(answers[0]))) throw new Error("V01_PRICE_RPC_DIVERGENCE");
   return answers;
@@ -167,8 +185,8 @@ export async function agreedAnswers<T>(endpoints: readonly string[], read: (endp
 
 /** eth_call at a fixed block; two hosts' answers must be byte-identical. */
 export async function agreedCall(endpoints: readonly string[], to: string, data: string, block: number, fetchImpl: typeof fetch = fetch): Promise<string> {
-  const [answer] = await agreedAnswers(endpoints, async endpoint => {
-    const value = await rpc(endpoint, "eth_call", [{ to, data }, hex(block)], fetchImpl);
+  const [answer] = await agreedAnswers(endpoints, async (endpoint, spareLeft) => {
+    const value = await rpc(endpoint, "eth_call", [{ to, data }, hex(block)], fetchImpl, spareLeft ? 0 : 2);
     if (typeof value !== "string" || !/^0x[0-9a-f]*$/i.test(value)) throw new Error("V01_PRICE_RPC_FAILED");
     return value.toLowerCase();
   }, value => value);

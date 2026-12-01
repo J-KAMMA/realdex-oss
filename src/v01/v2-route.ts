@@ -29,12 +29,12 @@ export type V2Readers = {
 export function liveV2Readers(fetchImpl: typeof fetch = fetch): V2Readers {
   return {
     chainId: async rpcs => {
-      const [id] = await agreedAnswers(rpcs, async endpoint => { const v = await rpc(endpoint, "eth_chainId", [], fetchImpl); if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error("V01_PRICE_RPC_FAILED"); return BigInt(v); }, id => id.toString());
+      const [id] = await agreedAnswers(rpcs, async (endpoint, spareLeft) => { const v = await rpc(endpoint, "eth_chainId", [], fetchImpl, spareLeft ? 0 : 2); if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error("V01_PRICE_RPC_FAILED"); return BigInt(v); }, id => id.toString());
       return Number(id);
     },
     head: async rpcs => {
       // Heads differ by a block or two between hosts; every call then reads the lowest one, minus confirmations.
-      const heads = await agreedAnswers(rpcs, async endpoint => { const v = await rpc(endpoint, "eth_blockNumber", [], fetchImpl); if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error("V01_PRICE_RPC_FAILED"); return Number(BigInt(v)); }, () => "");
+      const heads = await agreedAnswers(rpcs, async (endpoint, spareLeft) => { const v = await rpc(endpoint, "eth_blockNumber", [], fetchImpl, spareLeft ? 0 : 2); if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error("V01_PRICE_RPC_FAILED"); return Number(BigInt(v)); }, () => "");
       const head = Math.min(...heads) - CONFIRMATIONS;
       if (!(head > 0)) throw new Error("V01_PRICE_RPC_FAILED");
       return head;

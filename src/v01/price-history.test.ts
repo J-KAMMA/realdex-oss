@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agreedAnswers, SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
+import { noteRpcBusy, agreedAnswers, SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
 
 const AMBR = "0x5e3b07b3D6c6A8F77803735cE7c2D0e86Bb7079D";
 const JADE = "0xccdC2882207e499dB5a881E2f52EFf058D545E3f";
@@ -66,6 +66,25 @@ describe("v0.1 price history", () => {
 });
 
 describe("agreedAnswers", () => {
+  it("asks a host that recently answered 429 last, so the spare answers in its place", async () => {
+    const h = ["https://busy-a.example/", "https://busy-b.example/", "https://busy-c.example/"];
+    noteRpcBusy(h[1]);
+    const asked: string[] = [];
+    expect(await agreedAnswers(h, async e => { asked.push(e); return "0x1"; }, v => v)).toEqual(["0x1", "0x1"]);
+    expect(asked.sort()).toEqual([h[0], h[2]]);
+  });
+  it("asks a failed host again, with retries, when the spares could not make two answers", async () => {
+    const h = ["https://flaky-a.example/", "https://flaky-b.example/", "https://flaky-c.example/"];
+    const calls: string[] = [];
+    const read = async (e: string, spareLeft: boolean) => { calls.push(e + (spareLeft ? "" : "!")); if (e === h[2]) throw new Error("429"); if (e === h[1] && spareLeft) throw new Error("timeout"); return "0x1"; };
+    expect(await agreedAnswers(h, read, v => v)).toEqual(["0x1", "0x1"]);
+    expect(calls).toContain(h[1] + "!");
+  });
+  it("still asks a busy host when it is needed for two answers", async () => {
+    const h = ["https://busy-d.example/", "https://busy-e.example/"];
+    noteRpcBusy(h[0]);
+    expect(await agreedAnswers(h, async () => "0x1", v => v)).toEqual(["0x1", "0x1"]);
+  });
   const hosts = ["https://a.example/", "https://b.example/", "https://c.example/"];
   const from = (answers: Record<string, string | Error>) => { const asked: string[] = []; return { asked, read: async (h: string) => { asked.push(h); const a = answers[h]; if (a instanceof Error) throw a; return a; } }; };
   it("asks only the first two hosts when both answer alike", async () => {
