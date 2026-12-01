@@ -347,6 +347,15 @@ describe("planCrosschain with Across", () => {
     expect(across[0].steps.map(s => s.kind)).toEqual(["source-swap", "across-deposit", "across-fill"]);
     expect(across[0].stages.across!.deliversNative).toBe(false);
   });
+  it("reads each swap quote once per plan, so a host that refuses later reads cannot hide the Across USDC route", async () => {
+    const sim = newSim(), inner = readersFor(sim), basePair = lc(POOLS[0].market.pair);
+    let reserveReads = 0;
+    const readers: RunnerReaders = { ...inner, call: async (rpcs, to, data) => { if (lc(to) === basePair && data === "0x0902f1ac" && ++reserveReads > 1) throw new Error("429"); return inner.call(rpcs, to, data); } };
+    const plan = await planCrosschain(baseInput(sim, { readers, to: { chainId: 42161, token: USDC_ARB } }));
+    expect(plan.rejections.filter(r => r.provider === "across")).toEqual([]);
+    expect(plan.candidates.some(c => c.kind === "across")).toBe(true);
+    expect(plan.candidates.some(c => c.kind === "bridge")).toBe(true);
+  });
   it("rejects the Across candidate with ACROSS_FEE_UNAVAILABLE when the quote is down, and still returns CCTP", async () => {
     const plan = await planCrosschain(baseInput(newSim(), { across: { quote: async () => { throw new Error("ACROSS_FEE_UNAVAILABLE"); } } }));
     expect(plan.candidates.length).toBeGreaterThan(0);

@@ -201,7 +201,15 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   const reject = (code: CrosschainReasonCode, extra: Partial<CrosschainRejection> = {}) => { rejections.push({ code, ...extra }); return done([]); };
   const wrapped = (chainId: number): string | null => { const w = input.wrappedNative?.[chainId] ?? CROSSCHAIN_WRAPPED_NATIVE[chainId]; return w ? norm(w) : null; };
 
-  const routesOn = (chainId: number, a: string, b: string, amount: bigint) => bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId).catch(() => [] as UnifiedRoute[]);
+  // One quote per (chain, pair, amount) for the whole plan: CCTP and Across ask for the same source
+  // swap, and a second read of it can come back empty when a public host starts refusing reads.
+  const routeQuotes = new Map<string, Promise<UnifiedRoute[]>>();
+  const routesOn = (chainId: number, a: string, b: string, amount: bigint): Promise<UnifiedRoute[]> => {
+    const key = `${chainId}:${a}:${b}:${amount}`;
+    let quote = routeQuotes.get(key);
+    if (!quote) { quote = bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId).catch(() => [] as UnifiedRoute[]); routeQuotes.set(key, quote); }
+    return quote;
+  };
   const gasWeiOf = async (chainId: number, rpcs: readonly string[]): Promise<bigint | null> => {
     const known = input.gasPrices?.[chainId];
     if (known !== undefined) return known > 0n ? known : null;
