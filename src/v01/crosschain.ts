@@ -434,7 +434,23 @@ export function compareCandidates(x: CrosschainCandidate, y: CrosschainCandidate
   if (x.estimatedSeconds !== y.estimatedSeconds) return x.estimatedSeconds - y.estimatedSeconds;
   return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
 }
-const rank = (list: CrosschainCandidate[]) => [...list].sort(compareCandidates);
+/** A candidate receiving at most this much less than the best (in basis points) counts as "about the same". */
+export const CROSSCHAIN_NEAR_BEST_BPS = 10n;
+
+/**
+ * Best first. The fastest candidate within CROSSCHAIN_NEAR_BEST_BPS (0.1%) of the best net output
+ * leads, so a 20-minute route does not top one that is seconds long for a few hundredths of a
+ * percent; the rest follow compareCandidates. Only amount and time decide the order.
+ */
+export function rankCandidates(list: readonly CrosschainCandidate[]): CrosschainCandidate[] {
+  const sorted = [...list].sort(compareCandidates);
+  if (sorted.length < 2) return sorted;
+  const best = sorted[0].netOut;
+  const near = sorted.filter(c => c.netOut * 10_000n >= best * (10_000n - CROSSCHAIN_NEAR_BEST_BPS));
+  const lead = near.reduce((a, c) => (c.estimatedSeconds < a.estimatedSeconds ? c : a));
+  return [lead, ...sorted.filter(c => c !== lead)];
+}
+const rank = rankCandidates;
 
 // ---- Step builders ----
 

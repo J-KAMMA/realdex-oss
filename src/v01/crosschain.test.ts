@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CCTP_V2_CHAINS, type CctpFees } from "./cctp-v2";
 import {
-  CROSSCHAIN_GAS_UNITS, CROSSCHAIN_STATE_SCHEMA, advanceCrosschainState, buildBurnStep, buildDestinationSwapStep, buildSourceSwapStep, compareCandidates,
+  CROSSCHAIN_GAS_UNITS, CROSSCHAIN_STATE_SCHEMA, advanceCrosschainState, buildBurnStep, buildDestinationSwapStep, buildSourceSwapStep, compareCandidates, rankCandidates,
   mintRecipientFor, newCrosschainState, nextCrosschainStep, parseCrosschainState, planCrosschain, usdcMintedFromLogs, type CrosschainCandidate, type PlanCrosschainInput,
 } from "./crosschain";
 import type { V2MarketSpec } from "./uniswap-v2-market";
@@ -180,11 +180,12 @@ describe("gas folding", () => {
 });
 
 describe("ranking", () => {
-  it("prefers the higher net output: standard (no Circle fee) beats fast when gas is equal", async () => {
-    const plan = await planCrosschain(base());
-    expect(plan.candidates[0].speed).toBe("standard");
-    expect(plan.candidates[1].speed).toBe("fast");
-    expect(plan.candidates[0].netOut).toBeGreaterThan(plan.candidates[1].netOut);
+  it("puts fast first when its fee keeps it within 0.1% of standard, and standard first when it does not", async () => {
+    const plan = await planCrosschain(base()); // fast costs 1.3 bps
+    expect(plan.candidates.map(c => c.speed)).toEqual(["fast", "standard"]);
+    expect(plan.candidates[1].netOut).toBeGreaterThan(plan.candidates[0].netOut);
+    const dear = await planCrosschain(base({ fees: fees(20_000n) })); // fast costs 20 bps
+    expect(dear.candidates.map(c => c.speed)).toEqual(["standard", "fast"]);
   });
 
   it("breaks an exact tie by fewer signatures, then speed, then id", async () => {
@@ -198,6 +199,19 @@ describe("ranking", () => {
     expect([fast, same].sort(compareCandidates)[0]).toBe(same); // last resort: id
     const richer: CrosschainCandidate = { ...fewer, netOut: fast.netOut + 1n, signatures: { ...fast.signatures, total: 99 } };
     expect([fast, richer].sort(compareCandidates)[0]).toBe(richer); // net output outranks everything
+  });
+});
+
+describe("rankCandidates: amount and time", () => {
+  const mk = (id: string, netOut: bigint, estimatedSeconds: number) => ({ id, netOut, estimatedSeconds, signatures: { total: 4 } }) as unknown as CrosschainCandidate;
+  it("puts the fastest candidate within 0.1% of the best first, and the rest by amount", () => {
+    const slow = mk("cctp-standard", 1_000_000n, 1200), fast = mk("across", 999_000n, 20), mid = mk("cctp-fast", 999_500n, 75), far = mk("other", 998_999n, 5);
+    expect(rankCandidates([slow, mid, fast, far]).map(c => c.id)).toEqual(["across", "cctp-standard", "cctp-fast", "other"]);
+  });
+  it("keeps the best amount first when nothing near it is faster", () => {
+    const best = mk("a", 1_000_000n, 20), slower = mk("b", 999_900n, 1200);
+    expect(rankCandidates([slower, best]).map(c => c.id)).toEqual(["a", "b"]);
+    expect(rankCandidates([])).toEqual([]);
   });
 });
 

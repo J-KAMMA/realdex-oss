@@ -55,7 +55,7 @@ AGPL-3.0).
   Starknet, Substrate, Sui, Tezos, TON, Tron and XRP Ledger.
 - Cross-chain: Circle CCTP route review and a bounded IBC relayer (`relay/`).
   The swap-and-bridge planner also compares Across Protocol (relayer fills, WETH and
-  USDC, `src/v01/across.ts`) with CCTP by net amount received only. Across's own
+  USDC, `src/v01/across.ts`) with CCTP by amount received and time: the fastest route within 0.1% of the best amount comes first. Across's own
   relayer and LP fee is the only fee; RealDEX adds none. `pnpm test:crosschain-fork`
   (with `REALDEX_ANVIL`) runs a real Across deposit on a Base fork and a relayer fill
   on an Arbitrum fork.
