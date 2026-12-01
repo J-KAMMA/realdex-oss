@@ -54,6 +54,11 @@ AGPL-3.0).
   Stellar, Internet Computer, and read-only request formats for Algorand, NEAR,
   Starknet, Substrate, Sui, Tezos, TON, Tron and XRP Ledger.
 - Cross-chain: Circle CCTP route review and a bounded IBC relayer (`relay/`).
+  The swap-and-bridge planner also compares Across Protocol (relayer fills, WETH and
+  USDC, `src/v01/across.ts`) with CCTP by net amount received only. Across's own
+  relayer and LP fee is the only fee; RealDEX adds none. `pnpm test:crosschain-fork`
+  (with `REALDEX_ANVIL`) runs a real Across deposit on a Base fork and a relayer fill
+  on an Arbitrum fork.
 
 Which families can sign and send, and which are read-only or testnet-only, is
 recorded per adapter in `docs/` and in `wallet/non-evm/capabilities-*.json`.

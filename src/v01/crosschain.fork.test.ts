@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AbiCoder, Interface, SigningKey, Wallet, hexlify, id, keccak256, randomBytes } from "ethers";
+import { ACROSS_CHAINS, acrossRelayDataFromRecord, type AcrossQuote, type AcrossQuoteRequest } from "./across";
 import { CCTP_V2_CHAINS, encodeCctpV2Message, parseCctpV2Message, type CctpFees } from "./cctp-v2";
 import { runCrosschain, type CrosschainWallet, type RunnerReaders } from "./crosschain-runner";
 import { advanceCrosschainState, parseCrosschainState, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, newCrosschainState, nextCrosschainStep, planCrosschain, usdcMintedFromLogs, type StepCall } from "./crosschain";
@@ -218,4 +219,105 @@ describe("swap + CCTP bridge + swap, Base WETH to Arbitrum WETH, on mainnet fork
     expect(got >= chosen.minOut).toBe(true);
     expect(await arb.view(ARB.usdc, ERC20.encodeFunctionData("balanceOf", [account]))).toBe(0n);
   }, 300_000);
+
+  // ---- Across: deposit on the Base fork through the real SpokePool, a relayer fills on the Arbitrum fork ----
+
+  const ACROSS_BASE = ACROSS_CHAINS[8453], ACROSS_ARB = ACROSS_CHAINS[42161];
+  const FILL = new Interface(["function fillRelay((bytes32 depositor, bytes32 recipient, bytes32 exclusiveRelayer, bytes32 inputToken, bytes32 outputToken, uint256 inputAmount, uint256 outputAmount, uint256 originChainId, uint256 depositId, uint32 fillDeadline, uint32 exclusivityDeadline, bytes message) relayData, uint256 repaymentChainId, bytes32 repaymentAddress)"]);
+  const word32 = (a: string) => "0x" + "0".repeat(24) + a.toLowerCase().slice(2);
+  /** A quote shaped like Across's own answer (0.2% fee), stamped with the Base fork's clock so the test does not depend on the live API. */
+  const forkQuote = async (r: AcrossQuoteRequest): Promise<AcrossQuote> => {
+    const t = await chainTime(base), total = (r.amount * 20n) / 10_000n;
+    return { readAt: t, originChainId: r.from.chainId, destinationChainId: r.to.chainId, inputToken: r.from.tokens[r.asset]!.toLowerCase(), outputToken: r.to.tokens[r.asset]!.toLowerCase(), inputAmount: r.amount, outputAmount: r.amount - total, totalRelayFee: total, lpFee: total / 5n, relayerFee: total - total / 5n, quoteTimestamp: t - 30, fillDeadline: t + 7200, estimatedFillTimeSec: 4, minDeposit: 1n, maxDeposit: 10n ** 30n, maxDepositInstant: 10n ** 29n };
+  };
+  const runnerReaders: RunnerReaders = { ...readers, receipt: async (rpcs, hash) => { const r = await forkOf(rpcs).call("eth_getTransactionReceipt", [hash]); return r ? { status: r.status === "0x1", blockHash: r.blockHash, logs: r.logs } : null; } };
+  const acrossPlan = async (recipient: string, amountIn: bigint) => {
+    const fees: CctpFees = { sourceDomain: BASE.domain, destinationDomain: ARB.domain, readAt: Math.floor(Date.now() / 1000), milliBps: { fast: 1300n, standard: 0n } };
+    return planCrosschain({
+      from: { chainId: 8453, token: WETH_BASE, amount: amountIn }, to: { chainId: 42161, token: WETH_ARB }, recipient, account,
+      v2Markets, v3Venues, readers, fees, across: { quote: forkQuote }, nowSeconds: await chainTime(base),
+    });
+  };
+  const acrossWallet = (): CrosschainWallet => {
+    let current = 8453;
+    const nodeOf = (chainId: number) => (chainId === 8453 ? base : arb);
+    return {
+      account: async () => account, chainId: async () => current, switchChain: async id => { current = id; },
+      send: async (chainId, c) => { expect(chainId).toBe(current); return await nodeOf(chainId).call("eth_sendTransaction", [{ from: account, to: c.to, data: c.data, value: "0x" + c.value.toString(16) }]) as string; },
+    };
+  };
+  /** The part a relayer plays: fund itself with WETH on Arbitrum, approve the pool and call the real fillRelay with the exact relay data. */
+  async function relayFill(record: NonNullable<Awaited<ReturnType<typeof runCrosschain>>["across"]>, recipient: string): Promise<void> {
+    const relayer = Wallet.createRandom().address;
+    await arb.call("anvil_setBalance", [relayer, "0x" + (10n ** 21n).toString(16)]);
+    await arb.call("anvil_impersonateAccount", [relayer]);
+    const out = BigInt(record.outputAmount);
+    expect((await arb.send(relayer, { to: WETH_ARB, data: ERC20.encodeFunctionData("deposit"), value: out })).status).toBe("0x1");
+    expect((await arb.send(relayer, { to: WETH_ARB, data: ERC20.encodeFunctionData("approve", [ACROSS_ARB.spokePool, out]), value: 0n })).status).toBe("0x1");
+    const d = acrossRelayDataFromRecord(record, ACROSS_BASE, ACROSS_ARB, account, recipient);
+    const tuple = [word32(d.depositor), word32(d.recipient), word32(d.exclusiveRelayer), word32(d.inputToken), word32(d.outputToken), d.inputAmount, d.outputAmount, BigInt(d.originChainId), d.depositId, d.fillDeadline, d.exclusivityDeadline, d.message];
+    const receipt = await arb.send(relayer, { to: ACROSS_ARB.spokePool, data: FILL.encodeFunctionData("fillRelay", [tuple, 1n, word32(relayer)]), value: 0n });
+    expect(receipt.status).toBe("0x1");
+  }
+
+  it("Across: deposits WETH on the Base fork, a relayer fills the Arbitrum fork, and the recipient receives exactly outputAmount", async () => {
+    const recipient = Wallet.createRandom().address;
+    const amountIn = 10n ** 17n;
+    expect((await base.send(account, { to: WETH_BASE, data: ERC20.encodeFunctionData("deposit"), value: 2n * amountIn })).status).toBe("0x1");
+    const balance = (n: Node, token: string, who: string) => n.view(token, ERC20.encodeFunctionData("balanceOf", [who]));
+    const plan = await acrossPlan(recipient, amountIn);
+    expect(plan.rejections.filter(r => r.provider === "across")).toEqual([]);
+    const chosen = plan.candidates.find(c => c.id === "ac:weth:direct>direct")!;
+    expect(chosen.kind).toBe("across");
+    expect(chosen.steps.map(s => s.kind)).toEqual(["across-deposit", "across-fill"]);
+    const wethBefore = await balance(base, WETH_BASE, account);
+    const saved: string[] = [];
+    let relayer: Promise<void> | null = null;
+    const final = await runCrosschain({
+      plan, candidate: chosen, wallet: acrossWallet(), readers: runnerReaders, v2Markets, v3Venues,
+      across: { quote: forkQuote, pollMs: 250, timeoutMs: 90_000 },
+      nowSeconds: () => chainTime(base),
+      onState: s => { saved.push(JSON.stringify(s)); if (s.across && !relayer) relayer = relayFill(s.across, recipient); },
+      sleep: ms => new Promise(r => setTimeout(r, Math.min(ms, 250))), receiptPollMs: 200, receiptTimeoutMs: 60_000,
+    });
+    await relayer;
+    expect(final.steps.every(s => s.status === "confirmed")).toBe(true);
+    // Base: exactly the amount left the account, and the approval was used up completely.
+    expect(wethBefore - await balance(base, WETH_BASE, account)).toBe(amountIn);
+    expect(await base.view(WETH_BASE, ERC20.encodeFunctionData("allowance", [account, ACROSS_BASE.spokePool]))).toBe(0n);
+    // Arbitrum: the pool unwraps WETH on fill, so the recipient holds exactly what the deposit signed as native ETH (and no WETH).
+    expect(chosen.stages.across!.deliversNative).toBe(true);
+    expect(BigInt(await arb.call("eth_getBalance", [recipient, "latest"]))).toBe(BigInt(final.across!.outputAmount));
+    expect(await balance(arb, WETH_ARB, recipient)).toBe(0n);
+    expect(BigInt(final.across!.outputAmount)).toBe(chosen.stages.across!.outputAmount);
+    expect(chosen.expectedOut).toBe(chosen.stages.across!.outputAmount);
+    expect(BigInt(final.steps[1].amountOut!)).toBe(chosen.expectedOut);
+    expect(parseCrosschainState(saved.at(-1)!)).toEqual(final);
+    // The state was saved with the relay hash before any wait on the destination.
+    expect(saved.findIndex(j => JSON.parse(j).across !== null)).toBeLessThan(saved.length - 1);
+  }, 300_000);
+
+  it("Across: a deposit nobody fills before its deadline is reported as expired with the refund details, and nothing is resent", async () => {
+    const recipient = Wallet.createRandom().address;
+    const amountIn = 10n ** 16n;
+    const plan = await acrossPlan(recipient, amountIn);
+    const chosen = plan.candidates.find(c => c.id === "ac:weth:direct>direct")!;
+    const sent: string[] = [];
+    const wallet = acrossWallet();
+    const counting: CrosschainWallet = { ...wallet, send: async (chainId, c) => { sent.push(c.to.toLowerCase()); return wallet.send(chainId, c); } };
+    let jumped = false;
+    const error = await runCrosschain({
+      plan, candidate: chosen, wallet: counting, readers: runnerReaders, v2Markets, v3Venues,
+      across: { quote: forkQuote, pollMs: 100, timeoutMs: 60_000 },
+      nowSeconds: () => chainTime(base),
+      // The destination chain's clock passes the deadline while the runner waits: the pool can never take this fill.
+      onState: async s => { if (s.across && !jumped) { jumped = true; await arb.call("evm_increaseTime", [9000]); await arb.call("evm_mine", []); } },
+      sleep: ms => new Promise(r => setTimeout(r, Math.min(ms, 100))), receiptPollMs: 200, receiptTimeoutMs: 60_000,
+    }).then(() => null, e => e as Error & { refund?: Record<string, unknown> });
+    expect(error?.message).toBe("CROSSCHAIN_ACROSS_EXPIRED");
+    expect(error?.refund).toMatchObject({ chainId: 8453, asset: "WETH", amount: amountIn.toString() });
+    expect(sent).toEqual([WETH_BASE, ACROSS_BASE.spokePool.toLowerCase()]); // approve and deposit once each
+    expect(BigInt(await arb.call("eth_getBalance", [recipient, "latest"]))).toBe(0n);
+  }, 300_000);
+
 });

@@ -4,6 +4,10 @@ import {
   CCTP_V2_CHAINS, buildCctpBurnPlan, buildCctpMintPlan, cctpMaxFee, readCctpFees, verifyCctpChain,
   type CctpAttestation, type CctpBurnPlan, type CctpFees, type CctpMintPlan, type CctpSpeed, type CctpV2Chain,
 } from "./cctp-v2";
+import {
+  ACROSS_CHAINS, ACROSS_DELIVERS_NATIVE, acrossTokenAddress, buildAcrossDepositPlan, liveAcrossQuoteReader, verifyAcrossChain,
+  type AcrossAsset, type AcrossChain, type AcrossDepositPlan, type AcrossQuote, type AcrossQuoteReader, type AcrossStateRecord,
+} from "./across";
 import type { V2MarketSpec } from "./uniswap-v2-market";
 import { V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, buildV2RoutePlan, revalidateV2RoutePlan, type V2Readers, type V2RoutePlan } from "./v2-route";
 import { bestRoute, buildV3SwapPlan, revalidateV3SwapPlan, type UnifiedRoute, type V3SwapPlan, type V3VenueSpec } from "./v3-route";
@@ -30,6 +34,8 @@ export const CROSSCHAIN_GAS_UNITS = Object.freeze({
   v3Swap1: 220_000n, v3Swap2: 350_000n,
   cctpBurn: 250_000n,
   cctpMint: 200_000n,
+  /** Across SpokePool.deposit: a token transfer in, a counter and one event. */
+  acrossDeposit: 200_000n,
 });
 /** Estimated wall-clock time, not a guarantee: fast attestations usually land within a minute, standard ones wait for finality (15 to 20 minutes). */
 export const CROSSCHAIN_TIME_ESTIMATE_SECONDS = Object.freeze({ fast: 60, standard: 1200, perSwap: 15 });
@@ -64,10 +70,11 @@ const bad = (): never => { throw new Error("CROSSCHAIN_INPUT_INVALID"); };
 export type CrosschainReasonCode =
   | "CROSSCHAIN_SAME_TOKEN" | "CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED" | "CROSSCHAIN_BRIDGE_UNSUPPORTED" | "CROSSCHAIN_NETWORK_MIX"
   | "CROSSCHAIN_IDENTITY_FAILED" | "CROSSCHAIN_FEE_UNAVAILABLE" | "CROSSCHAIN_SPEED_UNAVAILABLE" | "CROSSCHAIN_AMOUNT_TOO_SMALL"
-  | "CROSSCHAIN_NO_SOURCE_ROUTE" | "CROSSCHAIN_NO_DESTINATION_ROUTE" | "CROSSCHAIN_NO_ROUTE";
-export type CrosschainRejection = { code: CrosschainReasonCode; speed?: CctpSpeed; detail?: string };
+  | "CROSSCHAIN_NO_SOURCE_ROUTE" | "CROSSCHAIN_NO_DESTINATION_ROUTE" | "CROSSCHAIN_NO_ROUTE"
+  | "ACROSS_FEE_UNAVAILABLE" | "ACROSS_AMOUNT_OUT_OF_RANGE" | "ACROSS_AMOUNT_TOO_LOW";
+export type CrosschainRejection = { code: CrosschainReasonCode; speed?: CctpSpeed; /** Set on rejections that belong to the Across bridge (and the token it would carry). */ provider?: "across"; asset?: AcrossAsset; detail?: string };
 
-export type CrosschainStepKind = "swap" | "source-swap" | "burn" | "attestation" | "mint" | "destination-swap";
+export type CrosschainStepKind = "swap" | "source-swap" | "burn" | "attestation" | "mint" | "destination-swap" | "across-deposit" | "across-fill";
 export type CrosschainStepSummary = { kind: CrosschainStepKind; chainId: number; /** ERC-20 approvals this step may need (counted even if an allowance already exists). */ approvals: number; /** Transactions the user signs for this step, approvals included. */ signatures: number };
 
 export type StagePair = { expectedOut: bigint; minOut: bigint };
@@ -82,7 +89,8 @@ export type CrosschainGas = {
 };
 export type CrosschainCandidate = {
   id: string;
-  kind: "swap" | "bridge";
+  /** "bridge" is Circle CCTP; "across" is Across Protocol. */
+  kind: "swap" | "bridge" | "across";
   speed: CctpSpeed | null;
   sourceRoute: UnifiedRoute | null;
   destinationRoute: UnifiedRoute | null;
@@ -94,6 +102,8 @@ export type CrosschainCandidate = {
     sourceSwap: (StagePair & { amountIn: bigint }) | null;
     burn: { amount: bigint; minAmount: bigint; expectedFee: bigint; maxFee: bigint; expectedMinted: bigint; minMinted: bigint } | null;
     destinationSwap: (StagePair & { amountInExpected: bigint; amountInMin: bigint }) | null;
+    /** Present only on Across candidates. `amount` is the deposit (the source swap's expected output), `outputAmount` what the relayer must deliver, `minOutput` the floor a fresh quote must still meet at execution. */
+    across?: { asset: AcrossAsset; /** The recipient is paid in the chain's native token (WETH routes), not the token. */ deliversNative: boolean; sourceToken: string; destinationToken: string; amount: bigint; minAmount: bigint; outputAmount: bigint; minOutput: bigint; quoteTimestamp: number; fillDeadline: number };
   };
   /** What the recipient should get in tokenOut units, and the least they get if every stage slips fully (swap minimums compound on the MINIMUM minted amount). */
   expectedOut: bigint;
@@ -102,6 +112,8 @@ export type CrosschainCandidate = {
     sourcePoolFeeBps: number | null; destinationPoolFeeBps: number | null;
     /** Circle's published fee at the expected amount, and the cap carried by the burn. USDC base units; zero for no bridge. */
     circleExpected: bigint; circleMax: bigint;
+    /** Across candidates only: the bridge provider's whole fee (relayer + LP) in the bridged token at the expected amount. RealDEX adds nothing. */
+    across?: { asset: AcrossAsset; totalRelayFee: bigint; lpFee: bigint; relayerFee: bigint };
     gas: CrosschainGas;
   };
   /** expectedOut minus gas when priced, else expectedOut alone ("gas not priced"). */
@@ -163,6 +175,12 @@ export type PlanCrosschainInput = {
   wrappedNative?: Readonly<Record<number, string>>;
   slippageBps?: number;
   nowSeconds: number;
+  /**
+   * Adds Across as a second bridge, compared with Circle CCTP by net output only. Omitted, Across is
+   * not considered (no request is made to Across). `quote` reads Across's suggested fees (default:
+   * the live API); an unavailable quote rejects the Across candidate with ACROSS_FEE_UNAVAILABLE.
+   */
+  across?: { quote?: AcrossQuoteReader };
 };
 
 /**
@@ -227,34 +245,36 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     return done(out);
   }
 
-  // -- bridge --
+  // -- bridges: Circle CCTP, and Across when asked for; every candidate is ranked together --
+  const out: CrosschainCandidate[] = [];
+  const planCctp = async (): Promise<void> => {
+  const refuse = (code: CrosschainReasonCode) => { rejections.push({ code }); };
   const src = CCTP_V2_CHAINS[from.chainId], dst = CCTP_V2_CHAINS[to.chainId];
-  if (!src || !dst) return reject("CROSSCHAIN_BRIDGE_UNSUPPORTED");
-  if (src.network !== dst.network) return reject("CROSSCHAIN_NETWORK_MIX");
+  if (!src || !dst) return refuse("CROSSCHAIN_BRIDGE_UNSUPPORTED");
+  if (src.network !== dst.network) return refuse("CROSSCHAIN_NETWORK_MIX");
   const srcUsdc = norm(src.usdc), dstUsdc = norm(dst.usdc);
   const srcSwap = tokenIn !== srcUsdc, dstSwap = tokenOut !== dstUsdc;
-  if ((srcSwap && !V2_EXECUTION_CHAIN_IDS.includes(src.chainId)) || (dstSwap && !V2_EXECUTION_CHAIN_IDS.includes(dst.chainId))) return reject("CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED");
+  if ((srcSwap && !V2_EXECUTION_CHAIN_IDS.includes(src.chainId)) || (dstSwap && !V2_EXECUTION_CHAIN_IDS.includes(dst.chainId))) return refuse("CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED");
 
-  try { await Promise.all([verifyCctpChain(src, readers), verifyCctpChain(dst, readers)]); } catch { return reject("CROSSCHAIN_IDENTITY_FAILED"); }
+  try { await Promise.all([verifyCctpChain(src, readers), verifyCctpChain(dst, readers)]); } catch { return refuse("CROSSCHAIN_IDENTITY_FAILED"); }
   let fees: CctpFees;
-  try { fees = typeof input.fees === "function" ? await input.fees(src, dst) : input.fees ?? await readCctpFees(src, dst); } catch { return reject("CROSSCHAIN_FEE_UNAVAILABLE"); }
-  if (fees.sourceDomain !== src.domain || fees.destinationDomain !== dst.domain) return reject("CROSSCHAIN_FEE_UNAVAILABLE");
+  try { fees = typeof input.fees === "function" ? await input.fees(src, dst) : input.fees ?? await readCctpFees(src, dst); } catch { return refuse("CROSSCHAIN_FEE_UNAVAILABLE"); }
+  if (fees.sourceDomain !== src.domain || fees.destinationDomain !== dst.domain) return refuse("CROSSCHAIN_FEE_UNAVAILABLE");
 
   let sourceRoute: UnifiedRoute | null = null;
   if (srcSwap) {
     sourceRoute = (await routesOn(src.chainId, tokenIn, srcUsdc, from.amount))[0] ?? null;
-    if (!sourceRoute) return reject("CROSSCHAIN_NO_SOURCE_ROUTE");
+    if (!sourceRoute) return refuse("CROSSCHAIN_NO_SOURCE_ROUTE");
   }
   const burnExpected = sourceRoute ? sourceRoute.amountOut : from.amount;
   const burnMin = sourceRoute ? applySlippage(burnExpected, slippageBps) : from.amount;
-  if (burnMin <= 0n) return reject("CROSSCHAIN_AMOUNT_TOO_SMALL");
+  if (burnMin <= 0n) return refuse("CROSSCHAIN_AMOUNT_TOO_SMALL");
 
   // Destination quotes are cached per amount: standard (fee 0) and fast mint different amounts.
   const destQuotes = new Map<string, Promise<UnifiedRoute[]>>();
   const destRoutes = (amount: bigint) => { const k = amount.toString(); let p = destQuotes.get(k); if (!p) { p = routesOn(dst.chainId, dstUsdc, tokenOut, amount); destQuotes.set(k, p); } return p; };
 
   const srcGasPrice = await gasWeiOf(src.chainId, src.rpcs), dstGasPrice = await gasWeiOf(dst.chainId, dst.rpcs);
-  const out: CrosschainCandidate[] = [];
   for (const speed of ["fast", "standard"] as const) {
     if (fees.milliBps[speed] === undefined) { rejections.push({ code: "CROSSCHAIN_SPEED_UNAVAILABLE", speed }); continue; }
     let maxFeeMin: bigint, maxFee: bigint;
@@ -299,6 +319,93 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
       fees: { sourcePoolFeeBps: sourceRoute ? routePoolFeeBps(sourceRoute) : null, destinationPoolFeeBps: destinationRoute ? routePoolFeeBps(destinationRoute) : null, circleExpected, circleMax: maxFee, gas: { priced: inTokenOut !== null, units: { [src.chainId]: srcUnits, [dst.chainId]: dstUnits }, wei: { [src.chainId]: srcWei, [dst.chainId]: dstWei }, inTokenOut } },
     }));
   }
+  };
+
+  /** Across: swap to WETH or USDC, deposit into the origin SpokePool, a relayer fills the destination, swap to tokenOut. */
+  const planAcross = async (): Promise<void> => {
+    const options = input.across;
+    if (!options) return;
+    const a = ACROSS_CHAINS[from.chainId], b = ACROSS_CHAINS[to.chainId];
+    const refuse = (code: CrosschainReasonCode, asset?: AcrossAsset) => { rejections.push({ code, provider: "across", ...(asset ? { asset } : {}) }); };
+    if (!a || !b) return refuse("CROSSCHAIN_BRIDGE_UNSUPPORTED");
+    try { await Promise.all([verifyAcrossChain(a, readers), verifyAcrossChain(b, readers)]); } catch { return refuse("CROSSCHAIN_IDENTITY_FAILED"); }
+    const readQuote = options.quote ?? liveAcrossQuoteReader();
+    const srcGasPrice = await gasWeiOf(a.chainId, a.rpcs), dstGasPrice = await gasWeiOf(b.chainId, b.rpcs);
+    for (const asset of ["WETH", "USDC"] as const) {
+      if (!a.tokens[asset] || !b.tokens[asset]) continue;
+      const bridgeSrc = acrossTokenAddress(a, asset), bridgeDst = acrossTokenAddress(b, asset);
+      const srcSwap = tokenIn !== bridgeSrc, dstSwap = tokenOut !== bridgeDst;
+      // A WETH route pays the recipient in native ETH, so no destination swap can follow it: the USDC route covers those requests.
+      if (ACROSS_DELIVERS_NATIVE[asset] && dstSwap) continue;
+      if ((srcSwap && !V2_EXECUTION_CHAIN_IDS.includes(a.chainId)) || (dstSwap && !V2_EXECUTION_CHAIN_IDS.includes(b.chainId))) { refuse("CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED", asset); continue; }
+      let sourceRoute: UnifiedRoute | null = null;
+      if (srcSwap) {
+        sourceRoute = (await routesOn(a.chainId, tokenIn, bridgeSrc, from.amount))[0] ?? null;
+        if (!sourceRoute) { refuse("CROSSCHAIN_NO_SOURCE_ROUTE", asset); continue; }
+      }
+      const depositExpected = sourceRoute ? sourceRoute.amountOut : from.amount;
+      const depositMin = sourceRoute ? applySlippage(depositExpected, slippageBps) : from.amount;
+      if (depositMin <= 0n) { refuse("CROSSCHAIN_AMOUNT_TOO_SMALL", asset); continue; }
+      // The fee is read at the expected deposit and, when a swap comes first, at its minimum too.
+      let quote: AcrossQuote, quoteMin: AcrossQuote;
+      try {
+        quote = await readQuote({ from: a, to: b, asset, amount: depositExpected });
+        quoteMin = depositMin === depositExpected ? quote : await readQuote({ from: a, to: b, asset, amount: depositMin });
+      } catch (error) {
+        const code = (error as Error)?.message;
+        refuse(code === "ACROSS_AMOUNT_TOO_LOW" || code === "ACROSS_AMOUNT_OUT_OF_RANGE" ? code : "ACROSS_FEE_UNAVAILABLE", asset);
+        continue;
+      }
+      // A relayer delivers exactly outputAmount, so the destination swap's input is firm. The minimum
+      // applies the user's slippage to the fee a fresh quote may move to at execution.
+      const outputExpected = quote.outputAmount;
+      const minOutput = applySlippage(quoteMin.outputAmount, slippageBps);
+      if (minOutput <= 0n) { refuse("CROSSCHAIN_AMOUNT_TOO_SMALL", asset); continue; }
+      let destinationRoute: UnifiedRoute | null = null, destMin: UnifiedRoute | null = null;
+      if (dstSwap) {
+        destinationRoute = (await routesOn(b.chainId, bridgeDst, tokenOut, outputExpected))[0] ?? null;
+        if (!destinationRoute) { refuse("CROSSCHAIN_NO_DESTINATION_ROUTE", asset); continue; }
+        const atMin = await routesOn(b.chainId, bridgeDst, tokenOut, minOutput);
+        destMin = atMin.find(r => r.id === destinationRoute!.id) ?? atMin[0] ?? null;
+        if (!destMin) { refuse("CROSSCHAIN_NO_DESTINATION_ROUTE", asset); continue; }
+      }
+      const expectedOut = destinationRoute ? destinationRoute.amountOut : outputExpected;
+      const minOut = destMin ? applySlippage(destMin.amountOut, slippageBps) : minOutput;
+
+      const srcUnits = (sourceRoute ? CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(sourceRoute) : 0n) + CROSSCHAIN_GAS_UNITS.approve + CROSSCHAIN_GAS_UNITS.acrossDeposit;
+      const dstUnits = destinationRoute ? CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(destinationRoute) : 0n;
+      const srcWei = srcGasPrice === null ? null : srcUnits * srcGasPrice, dstWei = dstUnits === 0n ? 0n : dstGasPrice === null ? null : dstUnits * dstGasPrice;
+      let inTokenOut: bigint | null = null;
+      if (srcWei !== null && dstWei !== null) {
+        // Source gas goes through the bridged token on the origin chain, then to tokenOut at the quote's own rate; destination gas goes straight to tokenOut.
+        const [srcInBridge, dstInOut] = await Promise.all([nativeToToken(a.chainId, bridgeSrc, srcWei), dstWei === 0n ? Promise.resolve(0n) : nativeToToken(b.chainId, tokenOut, dstWei)]);
+        if (srcInBridge !== null && dstInOut !== null) inTokenOut = (srcInBridge * expectedOut) / outputExpected + dstInOut;
+      }
+      const steps: CrosschainStepSummary[] = [];
+      if (sourceRoute) steps.push({ kind: "source-swap", chainId: a.chainId, approvals: 1, signatures: 2 });
+      steps.push({ kind: "across-deposit", chainId: a.chainId, approvals: 1, signatures: 2 }, { kind: "across-fill", chainId: b.chainId, approvals: 0, signatures: 0 });
+      if (destinationRoute) steps.push({ kind: "destination-swap", chainId: b.chainId, approvals: 1, signatures: 2 });
+      out.push(candidate({
+        id: `ac:${asset.toLowerCase()}:${sourceRoute?.id ?? "direct"}>${destinationRoute?.id ?? "direct"}`, kind: "across", speed: null, sourceRoute, destinationRoute, steps,
+        estimatedSeconds: Math.max(5, quote.estimatedFillTimeSec) + CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap * ((sourceRoute ? 1 : 0) + (destinationRoute ? 1 : 0)),
+        stages: {
+          sourceSwap: sourceRoute ? { amountIn: from.amount, expectedOut: depositExpected, minOut: depositMin } : null,
+          burn: null,
+          destinationSwap: destinationRoute && destMin ? { amountInExpected: outputExpected, amountInMin: minOutput, expectedOut: destinationRoute.amountOut, minOut } : null,
+          across: { asset, deliversNative: ACROSS_DELIVERS_NATIVE[asset], sourceToken: bridgeSrc, destinationToken: bridgeDst, amount: depositExpected, minAmount: depositMin, outputAmount: outputExpected, minOutput, quoteTimestamp: quote.quoteTimestamp, fillDeadline: quote.fillDeadline },
+        },
+        expectedOut, minOut,
+        fees: {
+          sourcePoolFeeBps: sourceRoute ? routePoolFeeBps(sourceRoute) : null, destinationPoolFeeBps: destinationRoute ? routePoolFeeBps(destinationRoute) : null, circleExpected: 0n, circleMax: 0n,
+          across: { asset, totalRelayFee: quote.totalRelayFee, lpFee: quote.lpFee, relayerFee: quote.relayerFee },
+          gas: { priced: inTokenOut !== null, units: { [a.chainId]: srcUnits, [b.chainId]: dstUnits }, wei: { [a.chainId]: srcWei, [b.chainId]: dstWei }, inTokenOut },
+        },
+      }));
+    }
+  };
+
+  await planCctp();
+  await planAcross();
   if (!out.length && !rejections.length) rejections.push({ code: "CROSSCHAIN_NO_ROUTE" });
   return done(out);
 }
@@ -359,10 +466,10 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
 }
 
 /** Step 1 (skipped when tokenIn is already USDC): swap tokenIn for the source chain's USDC into the user's own account. */
-export function buildSourceSwapStep(input: { chainId: number; tokenIn: string; amountIn: bigint; account: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; route?: UnifiedRoute }): Promise<BuiltStep<SwapStepPlan>> {
-  const chain = CCTP_V2_CHAINS[input.chainId];
-  if (!chain) throw new Error("CROSSCHAIN_BRIDGE_UNSUPPORTED");
-  return buildSwapStep({ ...input, tokenOut: chain.usdc, recipient: input.account });
+export function buildSourceSwapStep(input: { chainId: number; tokenIn: string; amountIn: bigint; account: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; route?: UnifiedRoute; /** The token the next bridge carries (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
+  const token = input.bridgeToken ?? CCTP_V2_CHAINS[input.chainId]?.usdc;
+  if (!token) throw new Error("CROSSCHAIN_BRIDGE_UNSUPPORTED");
+  return buildSwapStep({ ...input, tokenOut: token, recipient: input.account });
 }
 
 /** Step 2: approve and burn exactly `amount` USDC (the actual source-swap output, read from the balance delta). */
@@ -398,13 +505,35 @@ export function usdcMintedFromLogs(logs: ReadonlyArray<{ address: string; topics
  * Step 4 (skipped when tokenOut is USDC; then an empty step returns the amount unchanged): re-quotes
  * on the ACTUAL minted amount, re-applies slippage, builds and revalidates the swap into `recipient`.
  */
-export async function buildDestinationSwapStep(input: { chainId: number; tokenOut: string; mintedAmount: bigint; recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; route?: UnifiedRoute }): Promise<BuiltStep<SwapStepPlan>> {
-  const chain = CCTP_V2_CHAINS[input.chainId];
-  if (!chain) throw new Error("CROSSCHAIN_BRIDGE_UNSUPPORTED");
+export async function buildDestinationSwapStep(input: { chainId: number; tokenOut: string; mintedAmount: bigint; recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; route?: UnifiedRoute; /** The token the bridge delivered (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
+  const bridged = input.bridgeToken ?? CCTP_V2_CHAINS[input.chainId]?.usdc;
+  if (!bridged) throw new Error("CROSSCHAIN_BRIDGE_UNSUPPORTED");
   if (typeof input.mintedAmount !== "bigint" || input.mintedAmount <= 0n) bad();
-  if (norm(input.tokenOut) === norm(chain.usdc)) return { chainId: chain.chainId, calls: [], expectedOut: input.mintedAmount, minOut: input.mintedAmount, plan: { kind: "none" } };
-  return buildSwapStep({ chainId: input.chainId, tokenIn: chain.usdc, tokenOut: input.tokenOut, amountIn: input.mintedAmount, recipient: input.recipient, slippageBps: input.slippageBps, nowSeconds: input.nowSeconds, readers: input.readers, v2Markets: input.v2Markets, v3Venues: input.v3Venues, route: input.route });
+  if (norm(input.tokenOut) === norm(bridged)) return { chainId: input.chainId, calls: [], expectedOut: input.mintedAmount, minOut: input.mintedAmount, plan: { kind: "none" } };
+  return buildSwapStep({ chainId: input.chainId, tokenIn: bridged, tokenOut: input.tokenOut, amountIn: input.mintedAmount, recipient: input.recipient, slippageBps: input.slippageBps, nowSeconds: input.nowSeconds, readers: input.readers, v2Markets: input.v2Markets, v3Venues: input.v3Venues, route: input.route });
 }
+
+/**
+ * Across step 2: approve exactly `amount` of the bridged token and deposit it into the origin
+ * SpokePool. `quote` must be a fresh read for exactly this amount (the runner reads it right before
+ * building); the deposit signs outputAmount = amount minus the quoted fee. Nothing is sent from here.
+ */
+export async function buildAcrossDepositStep(input: { from: AcrossChain; to: AcrossChain; asset: AcrossAsset; amount: bigint; account: string; recipient: string; quote: AcrossQuote; readers: V2Readers }): Promise<BuiltStep<AcrossDepositPlan>> {
+  const plan = await buildAcrossDepositPlan(input);
+  return {
+    chainId: plan.originChainId,
+    calls: [{ to: plan.deposit.to, data: plan.deposit.data, value: 0n }],
+    approval: { to: plan.approval.to, data: plan.approval.data, value: 0n, token: plan.approval.to, spender: plan.approval.spender, amount: plan.approval.amount },
+    expectedOut: plan.outputAmount, minOut: plan.minReceived, plan,
+  };
+}
+
+/** Where the bridged token must land: the recipient directly when tokenOut is that token, else the user's own account that signs the destination swap. */
+export const acrossRecipientFor = (request: Pick<CrosschainRequest, "toChainId" | "tokenOut" | "account" | "recipient">, asset: AcrossAsset): string => {
+  const chain = ACROSS_CHAINS[request.toChainId];
+  if (!chain) throw new Error("CROSSCHAIN_BRIDGE_UNSUPPORTED");
+  return norm(request.tokenOut) === acrossTokenAddress(chain, asset) ? request.recipient : request.account;
+};
 
 /** Where the minted USDC must land: the recipient directly when tokenOut is USDC, else the user's own account that signs the destination swap. */
 export const mintRecipientFor = (request: Pick<CrosschainRequest, "toChainId" | "tokenOut" | "account" | "recipient">): string => {
@@ -427,6 +556,8 @@ export type CrosschainState = {
   createdAt: number;
   steps: CrosschainStateStep[];
   attestation: { message: string; attestation: string; eventNonce: string } | null;
+  /** Set when an Across deposit is confirmed: what the destination pool reports the fill under. Absent in states saved before Across existed (read as null). */
+  across: AcrossStateRecord | null;
 };
 
 export function newCrosschainState(plan: Pick<CrosschainPlan, "request">, chosen: CrosschainCandidate, createdAt: number): CrosschainState {
@@ -436,7 +567,7 @@ export function newCrosschainState(plan: Pick<CrosschainPlan, "request">, chosen
     request: { fromChainId: r.fromChainId, toChainId: r.toChainId, tokenIn: r.tokenIn, tokenOut: r.tokenOut, amountIn: r.amountIn.toString(), account: r.account, recipient: r.recipient, slippageBps: r.slippageBps },
     speed: chosen.speed, candidateId: chosen.id, createdAt,
     steps: chosen.steps.map(s => ({ kind: s.kind, chainId: s.chainId, status: "pending", approvalTxHash: null, txHash: null, amountIn: null, amountOut: null })),
-    attestation: null,
+    attestation: null, across: null,
   };
 }
 
@@ -446,9 +577,14 @@ export const nextCrosschainStep = (state: CrosschainState): { index: number; ste
   return index < 0 ? null : { index, step: state.steps[index] };
 };
 
-export type StepPatch = { status?: StepStatus; approvalTxHash?: string; txHash?: string; amountIn?: bigint; amountOut?: bigint; attestation?: { message: string; attestation: string; eventNonce: string } };
+export type StepPatch = { status?: StepStatus; approvalTxHash?: string; txHash?: string; amountIn?: bigint; amountOut?: bigint; attestation?: { message: string; attestation: string; eventNonce: string }; across?: AcrossStateRecord };
 const HASH = /^0x[0-9a-f]{64}$/i, HEX = /^0x(?:[0-9a-f]{2})+$/i, DEC = /^(0|[1-9][0-9]*)$/;
 const STATUS_ORDER: Record<StepStatus, number> = { pending: 0, submitted: 1, confirmed: 2 };
+
+function isAcrossRecord(r: AcrossStateRecord): boolean {
+  return !!r && (r.asset === "WETH" || r.asset === "USDC") && DEC.test(r.depositId) && HASH.test(r.relayHash) && DEC.test(r.inputAmount) && DEC.test(r.outputAmount)
+    && Number.isSafeInteger(r.quoteTimestamp) && r.quoteTimestamp > 0 && Number.isSafeInteger(r.fillDeadline) && r.fillDeadline > r.quoteTimestamp && BigInt(r.outputAmount) > 0n && BigInt(r.outputAmount) < BigInt(r.inputAmount);
+}
 
 /** Returns a new state with `patch` applied to step `index`. Steps complete in order; a status never goes backwards. */
 export function advanceCrosschainState(state: CrosschainState, index: number, patch: StepPatch): CrosschainState {
@@ -467,10 +603,16 @@ export function advanceCrosschainState(state: CrosschainState, index: number, pa
     if (step.kind !== "attestation" || !HEX.test(patch.attestation.message) || !HEX.test(patch.attestation.attestation) || typeof patch.attestation.eventNonce !== "string") return fail();
     attestation = { message: patch.attestation.message.toLowerCase(), attestation: patch.attestation.attestation.toLowerCase(), eventNonce: patch.attestation.eventNonce };
   }
-  if (next.status !== "pending" && step.kind !== "attestation" && next.txHash === null) return fail();
-  if (next.status === "confirmed" && (step.kind === "attestation" ? attestation === null : next.amountOut === null)) return fail();
+  let across = state.across;
+  if (patch.across !== undefined) {
+    if (step.kind !== "across-deposit" || !isAcrossRecord(patch.across)) return fail();
+    across = { ...patch.across, relayHash: patch.across.relayHash.toLowerCase() };
+  }
+  // Attestation and the Across fill are waited on, not sent: they have no transaction of their own.
+  if (next.status !== "pending" && step.kind !== "attestation" && step.kind !== "across-fill" && next.txHash === null) return fail();
+  if (next.status === "confirmed" && (step.kind === "attestation" ? attestation === null : step.kind === "across-deposit" ? across === null || next.amountOut === null : next.amountOut === null)) return fail();
   const steps = state.steps.map((s, i) => (i === index ? next : s));
-  return { ...state, steps, attestation };
+  return { ...state, steps, attestation, across };
 }
 
 /** Strict parse of a stored state (an object or its JSON text). Anything off throws CROSSCHAIN_STATE_INVALID. */
@@ -484,7 +626,9 @@ export function parseCrosschainState(input: unknown): CrosschainState {
     if (Object.keys(o).length !== keys.length || keys.some(k => !(k in o))) return fail();
     return o;
   };
-  const s = obj(value, ["schema", "request", "speed", "candidateId", "createdAt", "steps", "attestation"]);
+  // `across` was added later: a state saved without it is still valid and reads as null.
+  const legacy = !!value && typeof value === "object" && !Array.isArray(value) && !("across" in (value as object));
+  const s = obj(value, legacy ? ["schema", "request", "speed", "candidateId", "createdAt", "steps", "attestation"] : ["schema", "request", "speed", "candidateId", "createdAt", "steps", "attestation", "across"]);
   const r = obj(s.request, ["fromChainId", "toChainId", "tokenIn", "tokenOut", "amountIn", "account", "recipient", "slippageBps"]);
   const addr = (v: unknown) => (typeof v === "string" && /^0x[0-9a-f]{40}$/.test(v) ? v : fail());
   const int = (v: unknown) => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : fail());
@@ -492,7 +636,7 @@ export function parseCrosschainState(input: unknown): CrosschainState {
   const decOrNull = (v: unknown) => (v === null ? null : dec(v));
   const hashOrNull = (v: unknown) => (v === null ? null : typeof v === "string" && /^0x[0-9a-f]{64}$/.test(v) ? v : fail());
   if (s.schema !== CROSSCHAIN_STATE_SCHEMA || (s.speed !== null && s.speed !== "fast" && s.speed !== "standard") || typeof s.candidateId !== "string" || !Array.isArray(s.steps) || s.steps.length < 1 || s.steps.length > 6) return fail();
-  const kinds: readonly string[] = ["swap", "source-swap", "burn", "attestation", "mint", "destination-swap"];
+  const kinds: readonly string[] = ["swap", "source-swap", "burn", "attestation", "mint", "destination-swap", "across-deposit", "across-fill"];
   let seenOpen = false;
   const steps = s.steps.map((raw): CrosschainStateStep => {
     const o = obj(raw, ["kind", "chainId", "status", "approvalTxHash", "txHash", "amountIn", "amountOut"]);
@@ -507,9 +651,17 @@ export function parseCrosschainState(input: unknown): CrosschainState {
     if (typeof a.message !== "string" || !HEX.test(a.message) || typeof a.attestation !== "string" || !HEX.test(a.attestation) || typeof a.eventNonce !== "string") return fail();
     attestation = { message: a.message, attestation: a.attestation, eventNonce: a.eventNonce };
   }
+  let across: AcrossStateRecord | null = null;
+  if (!legacy && s.across !== null) {
+    const x = obj(s.across, ["asset", "depositId", "relayHash", "quoteTimestamp", "fillDeadline", "inputAmount", "outputAmount"]);
+    const record: AcrossStateRecord = { asset: x.asset as AcrossAsset, depositId: dec(x.depositId), relayHash: typeof x.relayHash === "string" && /^0x[0-9a-f]{64}$/.test(x.relayHash) ? x.relayHash : fail(), quoteTimestamp: int(x.quoteTimestamp), fillDeadline: int(x.fillDeadline), inputAmount: dec(x.inputAmount), outputAmount: dec(x.outputAmount) };
+    if (!isAcrossRecord(record)) return fail();
+    across = record;
+  }
+  if (across === null && steps.some(st => (st.kind === "across-deposit" || st.kind === "across-fill") && st.status === "confirmed")) return fail();
   return {
     schema: CROSSCHAIN_STATE_SCHEMA,
     request: { fromChainId: int(r.fromChainId), toChainId: int(r.toChainId), tokenIn: addr(r.tokenIn), tokenOut: addr(r.tokenOut), amountIn: dec(r.amountIn), account: addr(r.account), recipient: addr(r.recipient), slippageBps: int(r.slippageBps) },
-    speed: s.speed as CctpSpeed | null, candidateId: s.candidateId, createdAt: int(s.createdAt), steps, attestation,
+    speed: s.speed as CctpSpeed | null, candidateId: s.candidateId, createdAt: int(s.createdAt), steps, attestation, across,
   };
 }
