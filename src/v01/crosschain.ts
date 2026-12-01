@@ -452,6 +452,18 @@ export function rankCandidates(list: readonly CrosschainCandidate[]): Crosschain
 }
 const rank = rankCandidates;
 
+/** A route that lands within this many seconds is practical; CCTP standard (about 20 minutes) is not. */
+export const CROSSCHAIN_PRACTICAL_SECONDS = 300;
+
+/**
+ * The routes to offer: those that land within CROSSCHAIN_PRACTICAL_SECONDS, in their order. Slower
+ * routes are offered only when nothing faster exists. Resuming a transfer must use the full plan.
+ */
+export function practicalCandidates(plan: CrosschainPlan): CrosschainPlan {
+  const quick = plan.candidates.filter(c => c.estimatedSeconds <= CROSSCHAIN_PRACTICAL_SECONDS);
+  return quick.length ? { ...plan, candidates: quick } : plan;
+}
+
 // ---- Step builders ----
 
 export type StepCall = { to: string; data: string; value: bigint };

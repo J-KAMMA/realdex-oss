@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CCTP_V2_CHAINS, type CctpFees } from "./cctp-v2";
 import {
-  CROSSCHAIN_GAS_UNITS, CROSSCHAIN_STATE_SCHEMA, advanceCrosschainState, buildBurnStep, buildDestinationSwapStep, buildSourceSwapStep, compareCandidates, rankCandidates,
+  CROSSCHAIN_GAS_UNITS, CROSSCHAIN_STATE_SCHEMA, advanceCrosschainState, buildBurnStep, buildDestinationSwapStep, buildSourceSwapStep, compareCandidates, rankCandidates, practicalCandidates, type CrosschainPlan,
   mintRecipientFor, newCrosschainState, nextCrosschainStep, parseCrosschainState, planCrosschain, usdcMintedFromLogs, type CrosschainCandidate, type PlanCrosschainInput,
 } from "./crosschain";
 import type { V2MarketSpec } from "./uniswap-v2-market";
@@ -212,6 +212,18 @@ describe("rankCandidates: amount and time", () => {
     const best = mk("a", 1_000_000n, 20), slower = mk("b", 999_900n, 1200);
     expect(rankCandidates([slower, best]).map(c => c.id)).toEqual(["a", "b"]);
     expect(rankCandidates([])).toEqual([]);
+  });
+});
+
+describe("practicalCandidates", () => {
+  const mk = (id: string, estimatedSeconds: number) => ({ id, estimatedSeconds }) as unknown as CrosschainCandidate;
+  const plan = (...c: CrosschainCandidate[]) => ({ request: {}, candidates: c, rejections: [] }) as unknown as CrosschainPlan;
+  it("drops routes slower than five minutes when a quicker one exists, keeping the order", () => {
+    expect(practicalCandidates(plan(mk("standard", 1200), mk("across", 20), mk("fast", 75))).candidates.map(c => c.id)).toEqual(["across", "fast"]);
+  });
+  it("keeps slow routes when they are all there is", () => {
+    const only = plan(mk("standard", 1200));
+    expect(practicalCandidates(only)).toBe(only);
   });
 });
 

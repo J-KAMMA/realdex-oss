@@ -5,7 +5,7 @@ import { CCTP_V2_CHAINS, readCctpFees } from "./cctp-v2";
 import { V2_EXECUTION_CHAIN_IDS, liveV2Readers } from "./v2-route";
 import { parseMarketList, type V2MarketSpec } from "./uniswap-v2-market";
 import { parseV3Venues } from "./v3-route";
-import { liveGasPriceReader, parseCrosschainState, planCrosschain, type CrosschainCandidate, type CrosschainPlan, type CrosschainState } from "./crosschain";
+import { liveGasPriceReader, parseCrosschainState, planCrosschain, practicalCandidates, type CrosschainCandidate, type CrosschainPlan, type CrosschainState } from "./crosschain";
 import { liveReceiptReader, runCrosschain, type CrosschainWallet } from "./crosschain-runner";
 import marketListExample from "./market-list.example.json";
 import v3VenuesExample from "./v3-venues.example.json";
@@ -74,7 +74,7 @@ export function V01CrosschainPanel(props: { wallet?: Eip1193 }) {
       v2Markets: MARKETS, v3Venues: V3, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), across: {},
       slippageBps: Math.round(Number(slippage) * 100), nowSeconds: Math.floor(Date.now() / 1000),
     });
-    setPlan(next); setChoice(next.candidates[0]?.id ?? "");
+    const shown = practicalCandidates(next); setPlan(shown); setChoice(shown.candidates[0]?.id ?? "");
     if (!next.candidates.length) throw new Error(next.rejections[0]?.code ?? "CROSSCHAIN_NO_ROUTE");
   });
 
