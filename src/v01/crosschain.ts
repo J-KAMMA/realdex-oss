@@ -288,6 +288,18 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   const destQuotes = new Map<string, Promise<UnifiedRoute[]>>();
   const destRoutes = (amount: bigint) => { const k = amount.toString(); let p = destQuotes.get(k); if (!p) { p = routesOn(dst.chainId, dstUsdc, tokenOut, amount); destQuotes.set(k, p); } return p; };
 
+  // Every destination amount is known now: start their searches together instead of one by one
+  // (each is cached by amount, and the loop below reads them in the same order as before).
+  if (dstSwap) for (const speed of ["fast", "standard"] as const) {
+    if (fees.milliBps[speed] === undefined) continue;
+    try {
+      const maxFeeMin = cctpMaxFee(burnMin, speed, fees), maxFee = cctpMaxFee(burnExpected, speed, fees);
+      if (maxFeeMin >= burnMin || maxFee >= burnExpected) continue;
+      void destRoutes(burnExpected - expectedCircleFee(burnExpected, speed, fees));
+      void destRoutes(burnMin - maxFeeMin);
+    } catch { /* the loop below reports it */ }
+  }
+
   const srcGasPrice = await gasWeiOf(src.chainId, src.rpcs), dstGasPrice = await gasWeiOf(dst.chainId, dst.rpcs);
   for (const speed of ["fast", "standard"] as const) {
     if (fees.milliBps[speed] === undefined) { rejections.push({ code: "CROSSCHAIN_SPEED_UNAVAILABLE", speed }); continue; }
@@ -377,6 +389,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
       if (minOutput <= 0n) { refuse("CROSSCHAIN_AMOUNT_TOO_SMALL", asset); continue; }
       let destinationRoute: UnifiedRoute | null = null, destMin: UnifiedRoute | null = null;
       if (dstSwap) {
+        void routesOn(b.chainId, bridgeDst, tokenOut, minOutput); // searched alongside the expected amount
         destinationRoute = (await routesOn(b.chainId, bridgeDst, tokenOut, outputExpected))[0] ?? null;
         if (!destinationRoute) { refuse("CROSSCHAIN_NO_DESTINATION_ROUTE", asset); continue; }
         const atMin = await routesOn(b.chainId, bridgeDst, tokenOut, minOutput);
