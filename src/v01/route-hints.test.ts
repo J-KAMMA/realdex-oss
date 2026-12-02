@@ -13,7 +13,7 @@ describe("kyberRouteHints", () => {
   it("names the listed venues and middle tokens of the route, and sends no account", async () => {
     seen = [];
     const hint = await kyberRouteHints(answer([[{ exchange: "uniswapv3", tokenIn: WETH, tokenOut: MID }, { exchange: "uniswapv3", tokenIn: MID, tokenOut: USDC }], [{ exchange: "uniswapv3", tokenIn: WETH, tokenOut: USDC }]]))(query());
-    expect(hint).toEqual({ v3VenueIds: ["base-univ3"], v2: false, solidlyVenueIds: [], intermediates: [MID] });
+    expect(hint).toEqual({ v3VenueIds: ["base-univ3"], v2: false, solidlyVenueIds: [], intermediates: [MID], clNamed: false, clPools: [] });
     expect(seen).toHaveLength(1);
     expect(seen[0]).toContain("/base/api/v1/routes?tokenIn=" + WETH);
     expect(seen[0]).toContain("includedSources=uniswapv3");

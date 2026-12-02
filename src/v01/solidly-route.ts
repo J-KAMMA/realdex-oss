@@ -96,8 +96,15 @@ export type SolidlyLeg = { from: string; to: string; stable: boolean; factory: s
 
 type SolidlyRef = Pick<SolidlyVenueSpec, "chainId" | "rpcs" | "factory" | "router" | "slipstream" | "slipstreamMore">;
 type PoolRead = { pool: string; feePips: number };
-type Ctx = { pools: Map<string, Promise<PoolRead>>; linkage: Map<string, Promise<void>> };
-const newCtx = (): Ctx => ({ pools: new Map(), linkage: new Map() });
+type Ctx = { pools: Map<string, Promise<PoolRead>>; linkage: Map<string, Promise<void>>; spacings: Map<string, Promise<number[]>> };
+const newCtx = (): Ctx => ({ pools: new Map(), linkage: new Map(), spacings: new Map() });
+/** A Slipstream factory's listed tick spacings at one block, read once per ctx however many pools ask. */
+function clSpacings(s: SolidlySlipstreamSpec, v: SolidlyRef, readers: V2Readers, block: number, ctx: Ctx): Promise<number[]> {
+  const key = `${s.factory}|${block}`;
+  let p = ctx.spacings.get(key);
+  if (!p) { p = readers.call(v.rpcs, s.factory, CL_FACTORY.encodeFunctionData("tickSpacings"), block).then(raw => (CL_FACTORY.decodeFunctionResult("tickSpacings", raw)[0] as bigint[]).map(Number)); ctx.spacings.set(key, p); }
+  return p;
+}
 const isCl = (legs: readonly SolidlyLeg[]) => legs.length === 1 && legs[0].tickSpacing !== undefined;
 const clSpecs = (v: Pick<SolidlyVenueSpec, "slipstream" | "slipstreamMore">): SolidlySlipstreamSpec[] => (v.slipstream ? [v.slipstream, ...(v.slipstreamMore ?? [])] : []);
 const clSpecFor = (v: Pick<SolidlyVenueSpec, "slipstream" | "slipstreamMore">, factory: string) => clSpecs(v).find(c => same(c.factory, factory));
@@ -136,10 +143,10 @@ async function readClassicPool(v: SolidlyRef, a: string, b: string, stable: bool
 }
 
 /** Proves the Slipstream factory maps (a, b, tickSpacing) to a live pool of exactly these tokens and spacing. */
-async function readClPool(v: SolidlyRef, s: SolidlySlipstreamSpec, a: string, b: string, tickSpacing: number, readers: V2Readers, block: number, failure: string): Promise<PoolRead> {
+async function readClPool(v: SolidlyRef, s: SolidlySlipstreamSpec, a: string, b: string, tickSpacing: number, readers: V2Readers, block: number, failure: string, ctx: Ctx = newCtx()): Promise<PoolRead> {
   const call = (to: string, data: string) => readers.call(v.rpcs, to, data, block);
   let listedSpacings: number[];
-  try { listedSpacings = (CL_FACTORY.decodeFunctionResult("tickSpacings", await call(s.factory, CL_FACTORY.encodeFunctionData("tickSpacings")))[0] as bigint[]).map(Number); } catch { throw new Error("SOLIDLY_IDENTITY_MISMATCH"); }
+  try { listedSpacings = await clSpacings(s, v, readers, block, ctx); } catch { throw new Error("SOLIDLY_IDENTITY_MISMATCH"); }
   if (!listedSpacings.includes(tickSpacing)) throw new Error(failure);
   const listed = wordAddress(await call(s.factory, CL_FACTORY.encodeFunctionData("getPool", [a, b, tickSpacing])));
   if (listed === ZERO) throw new Error(failure);
@@ -165,7 +172,7 @@ async function proveRoute(v: SolidlyRef, legs: readonly SolidlyLeg[], amountIn: 
   const reads = legs.map(leg => {
     const key = `${v.chainId}|${spec ? spec.factory : v.factory}|${leg.from}|${leg.to}|${cl ? "t" + leg.tickSpacing : leg.stable ? "s" : "v"}|${block}`;
     let p = ctx.pools.get(key);
-    if (!p) { p = spec ? readClPool(v, spec, leg.from, leg.to, leg.tickSpacing as number, readers, block, failure) : readClassicPool(v, leg.from, leg.to, leg.stable, readers, block, failure); ctx.pools.set(key, p); }
+    if (!p) { p = spec ? readClPool(v, spec, leg.from, leg.to, leg.tickSpacing as number, readers, block, failure, ctx) : readClassicPool(v, leg.from, leg.to, leg.stable, readers, block, failure); ctx.pools.set(key, p); }
     return p;
   });
   const [, ...pools] = await Promise.all([linked, ...reads]);
@@ -239,7 +246,7 @@ async function quoteVenue(v: SolidlyVenueSpec, a: string, b: string, amountIn: b
   const concentrated = async () => {
     const one = async (c: SolidlySlipstreamSpec) => {
       let spacings: number[] = [];
-      try { spacings = (CL_FACTORY.decodeFunctionResult("tickSpacings", await readers.call(v.rpcs, c.factory, CL_FACTORY.encodeFunctionData("tickSpacings"), block))[0] as bigint[]).map(Number).filter(isSpacing); } catch { spacings = []; }
+      try { spacings = (await clSpacings(c, v, readers, block, ctx)).filter(isSpacing); } catch { spacings = []; }
       return Promise.all(spacings.slice(0, 12).map(tickSpacing => quote([{ from: a, to: b, stable: false, factory: c.factory, tickSpacing }], amountIn)));
     };
     return (await Promise.all(clSpecs(v).map(one))).flat();

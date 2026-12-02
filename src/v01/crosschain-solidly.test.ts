@@ -5,6 +5,7 @@ import { hintedRoute, kyberRouteHints, type RouteHint, type RouteHintReader } fr
 import { buildSolidlySwapPlan, parseSolidlyVenues, type SolidlyVenueSpec } from "./solidly-route";
 import venuesExample from "./solidly-venues.example.json";
 import type { V2Readers } from "./v2-route";
+import { bestRoute } from "./v3-route";
 
 // Aerodrome / Velodrome (classic and Slipstream) reached through the cross-chain planner and its
 // step builders. The chain is simulated: every read goes through one reader set that stands for
@@ -184,7 +185,7 @@ describe("Kyber source names for Solidly venues", () => {
   it("maps Aerodrome and its Slipstream ids to the Base venue", async () => {
     for (const name of ["aerodrome", "aerodrome-cl", "aerodrome-slipstream"]) {
       const hint = await kyberRouteHints(answer(name))(query(venue, 8453));
-      expect(hint, name).toEqual({ v3VenueIds: [], v2: false, solidlyVenueIds: ["base-aerodrome"], intermediates: [] });
+      expect(hint, name).toEqual({ v3VenueIds: [], v2: false, solidlyVenueIds: ["base-aerodrome"], intermediates: [], clNamed: name !== "aerodrome", clPools: [] });
     }
     expect(seen.at(-1)).toMatch(/includedSources=aerodrome,aerodrome-cl,aerodrome-slipstream/);
   });
@@ -237,7 +238,7 @@ describe("hintedRoute widens when the narrowed answer is far behind the finder's
   const A = venue, B: SolidlyVenueSpec = { ...venue, id: "base-aerodrome-b", slipstream: NEWER, slipstreamMore: undefined };
   const readers = () => chains(chain([{ ts: 200, rate: 2_000n * 10n ** 6n }]), chain([{ ts: 50, rate: 3_010n * 10n ** 6n }], {}, NEWER, 0x4000));
   const hintOf = (extra: Partial<RouteHint>): RouteHintReader => async () => ({ v3VenueIds: [], v2: false, solidlyVenueIds: ["base-aerodrome"], intermediates: [], ...extra });
-  const search = (hint: RouteHintReader, parallel = false) => hintedRoute(hint, [], [], WETH, USDC, E18, readers(), 8453, [], [A, B], { parallel });
+  const search = (hint: RouteHintReader, parallel = false) => hintedRoute(hint, [], [], WETH, USDC, E18, readers(), 8453, [], [A, B], [], { parallel });
   const U = 10n ** 6n;
   it("keeps the narrowed answer when the finder gives no figure, or one within 5 bps of ours", async () => {
     expect((await search(hintOf({})))[0].amountOut).toBe(2_000n * U);
@@ -262,5 +263,70 @@ describe("hintedRoute widens when the narrowed answer is far behind the finder's
     const q = { chainId: 8453, tokenIn: WETH, tokenOut: USDC, amountIn: E18, v2Markets: [], v3Venues: [], solidlyVenues: [A] };
     expect((await kyberRouteHints(reply("1666000000"))(q))?.quotedOut).toBe(1_666_000_000n);
     for (const bad of ["abc", "-5", "0", 12, null, "1".repeat(41)]) expect((await kyberRouteHints(reply(bad))(q))?.quotedOut, String(bad)).toBeUndefined();
+  });
+});
+
+describe("what a hinted search reads", () => {
+  const U = 10n ** 6n;
+  const spy = () => {
+    const inner = chains(chain([{ ts: 100, rate: 2_990n * U }]), chain([{ ts: 50, rate: 3_010n * U }], {}, NEWER, 0x4000));
+    const calls: string[] = [];
+    const readers: V2Readers = { ...inner, call: async (rpcs, to, data, block) => { calls.push(`${lc(to)}|${data}|${block}`); return inner.call(rpcs, to, data, block); } };
+    return { readers, calls, touched: (a: string) => calls.some(c => c.startsWith(lc(a))) };
+  };
+  const hint = (over: Partial<RouteHint>): RouteHintReader => async () => ({ v3VenueIds: [], v2: false, solidlyVenueIds: ["base-aerodrome"], intermediates: [], ...over });
+  const run = (s: ReturnType<typeof spy>, over: Partial<RouteHint>) => hintedRoute(hint(over), [], [], WETH, USDC, E18, s.readers, 8453, [], [twoDeployments]);
+
+  it("leaves the later Slipstream deployments unread when the finder's route named no Slipstream venue", async () => {
+    const s = spy();
+    const r = await run(s, { clNamed: false });
+    expect(r[0].amountOut).toBe(2_990n * U);
+    expect(s.touched(slipstream.factory)).toBe(true);
+    expect(s.touched(NEWER.factory)).toBe(false);
+  });
+  it("reads them when the finder's route named a Slipstream venue, or did not say", async () => {
+    for (const over of [{ clNamed: true }, {}]) {
+      const s = spy();
+      expect((await run(s, over))[0].amountOut).toBe(3_010n * U);
+      expect(s.touched(NEWER.factory)).toBe(true);
+    }
+  });
+  it("reads only the later deployment that owns the finder's Slipstream pool", async () => {
+    const first = spy();
+    expect((await run(first, { clNamed: true, clPools: [clAddr(0, 0x3000)] }))[0].amountOut).toBe(2_990n * U);
+    expect(first.touched(NEWER.factory)).toBe(false);
+    const later = spy();
+    expect((await run(later, { clNamed: true, clPools: [clAddr(0, 0x4000)] }))[0].amountOut).toBe(3_010n * U);
+    expect(later.touched(NEWER.factory)).toBe(true);
+    const unlisted = spy();
+    await run(unlisted, { clNamed: true, clPools: [clAddr(9, 0x9000)] });
+    expect(unlisted.touched(NEWER.factory)).toBe(true); // the pool could not be asked, so nothing is left out
+  });
+  it("takes the Slipstream pool addresses from the finder's reply, and only well-formed ones", async () => {
+    const pool = "0x" + "5a".repeat(20);
+    const reply = (swap: unknown) => (async () => new Response(JSON.stringify({ data: { routeSummary: { amountOut: "1", route: [[swap]] } } }))) as unknown as typeof fetch;
+    const q = { chainId: 8453, tokenIn: WETH, tokenOut: USDC, amountIn: E18, v2Markets: [], v3Venues: [], solidlyVenues: [venue] };
+    expect((await kyberRouteHints(reply({ exchange: "aerodrome-cl", tokenIn: WETH, tokenOut: USDC, pool }))(q))?.clPools).toEqual([pool]);
+    expect((await kyberRouteHints(reply({ exchange: "aerodrome-cl", tokenIn: WETH, tokenOut: USDC, pool: "nope" }))(q))?.clPools).toEqual([]);
+    expect((await kyberRouteHints(reply({ exchange: "aerodrome", tokenIn: WETH, tokenOut: USDC, pool }))(q))).toMatchObject({ clNamed: false, clPools: [] });
+  });
+  it("asks pools for factory() with the right selector", () => {
+    expect(new Interface(["function factory() view returns (address)"]).getFunction("factory")!.selector).toBe("0xc45a0155");
+  });
+  it("still reads them when a narrowed search that left them out is far behind the finder's figure", async () => {
+    const s = spy();
+    const r = await run(s, { clNamed: false, quotedOut: 3_010n * U });
+    expect(r[0].amountOut).toBe(3_010n * U);
+    expect(s.touched(NEWER.factory)).toBe(true);
+  });
+  it("does not ask the same question twice when it widens", async () => {
+    const s = spy();
+    await run(s, { clNamed: false, quotedOut: 3_010n * U });
+    expect(new Set(s.calls).size).toBe(s.calls.length);
+    const alone = spy();
+    await bestRoute([], [], WETH, USDC, E18, alone.readers, 8453, [], [twoDeployments]);
+    const narrowOnly = spy();
+    await run(narrowOnly, { clNamed: false });
+    expect(s.calls.length).toBeLessThan(alone.calls.length + narrowOnly.calls.length);
   });
 });

@@ -209,7 +209,7 @@ describe("through bestRoute, the hint, planCrosschain and buildSwapStep", () => 
     const fetchImpl = (async (url: string) => { expect(String(url)).toContain("includedSources=woofi-v3"); return new Response(JSON.stringify({ data: { routeSummary: { route: [[{ exchange: "woofi-v3", tokenIn: WETH, tokenOut: USDC }]] } } })); }) as unknown as typeof fetch;
     const hints = kyberRouteHints(fetchImpl);
     const q = { chainId: 10, tokenIn: WETH, tokenOut: USDC, amountIn: E18, v2Markets: [], v3Venues: [], solidlyVenues: [], woofiVenues: venues };
-    expect(await hints(q)).toEqual({ v3VenueIds: [], v2: false, solidlyVenueIds: [], intermediates: [], woofiVenueIds: ["op-woofi"] });
+    expect(await hints(q)).toEqual({ v3VenueIds: [], v2: false, solidlyVenueIds: [], intermediates: [], clNamed: false, clPools: [], woofiVenueIds: ["op-woofi"] });
     const routes = await hintedRoute(hints, [], [], WETH, USDC, E18, chain(world({ rate: 2_000n * 10n ** 6n })), 10, [], [], venues);
     expect(routes[0].id).toBe("woofi:op-woofi");
     expect(routes[0].amountOut).toBe(2_000n * 10n ** 6n);

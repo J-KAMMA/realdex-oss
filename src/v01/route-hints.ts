@@ -19,6 +19,16 @@ export type RouteHint = {
   quotedOut?: bigint;
   /** WOOFi venues the outside finder routed through; omitted when it named none. */
   woofiVenueIds?: string[];
+  /**
+   * Whether the finder's route used one of our Slipstream venue ids. Only an explicit false lets the narrowed search
+   * leave the later Slipstream deployments unread; absent means unknown and they are read.
+   */
+  clNamed?: boolean;
+  /**
+   * The pool addresses of the finder's Slipstream swaps. Only a pointer to a deployment: each is asked for its factory(),
+   * and only the later deployments of ours with that factory are searched. Never read as a price or a route.
+   */
+  clPools?: string[];
 };
 export type RouteHintQuery = {
   chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint;
@@ -55,6 +65,9 @@ export const KYBER_HINT_TIMEOUT_MS = 2_500;
 /** A narrowed search that lands further than this below the finder's own figure is repeated over every listed route. */
 export const WIDEN_BELOW_HINT_BPS = 5n;
 const MAX_HINT_BYTES = 200_000;
+const MAX_CL_POOLS = 8;
+/** factory() */
+const FACTORY_SELECTOR = "0xc45a0155";
 
 /**
  * Asks KyberSwap's keyless route API which of our listed venues it would route through. It sends
@@ -89,24 +102,67 @@ export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https:/
     const summary = (body as { data?: { routeSummary?: { route?: unknown; amountOut?: unknown } } } | null)?.data?.routeSummary;
     const route = summary?.route;
     if (!Array.isArray(route) || route.length === 0 || route.length > 16) return null;
-    const hint: RouteHint = { v3VenueIds: [], v2: false, solidlyVenueIds: [], intermediates: [] };
+    const hint: RouteHint = { v3VenueIds: [], v2: false, solidlyVenueIds: [], intermediates: [], clNamed: false, clPools: [] };
     if (typeof summary?.amountOut === "string" && /^[0-9]{1,40}$/.test(summary.amountOut) && BigInt(summary.amountOut) > 0n) hint.quotedOut = BigInt(summary.amountOut);
     for (const path of route) {
       if (!Array.isArray(path) || path.length === 0 || path.length > 4) return null;
       for (const swap of path as unknown[]) {
-        const s = swap as { exchange?: unknown; tokenIn?: unknown; tokenOut?: unknown };
+        const s = swap as { exchange?: unknown; tokenIn?: unknown; tokenOut?: unknown; pool?: unknown };
         if (typeof s.exchange !== "string" || typeof s.tokenIn !== "string" || typeof s.tokenOut !== "string") return null;
         const tIn = norm(s.tokenIn), tOut = norm(s.tokenOut);
         if (!ADDRESS.test(tIn) || !ADDRESS.test(tOut)) return null;
         for (const t of [tIn, tOut]) if (t !== a && t !== b && !hint.intermediates.includes(t)) hint.intermediates.push(t);
         if (v3Of.has(s.exchange)) { for (const id of v3Of.get(s.exchange)!) if (!hint.v3VenueIds.includes(id)) hint.v3VenueIds.push(id); }
-        else if (solidlyOf.has(s.exchange)) { for (const id of solidlyOf.get(s.exchange)!) if (!hint.solidlyVenueIds.includes(id)) hint.solidlyVenueIds.push(id); }
+        else if (solidlyOf.has(s.exchange)) { if (/-cl$|slipstream/.test(s.exchange)) { hint.clNamed = true; const pool = typeof s.pool === "string" ? norm(s.pool) : ""; if (ADDRESS.test(pool) && !hint.clPools!.includes(pool) && hint.clPools!.length < MAX_CL_POOLS) hint.clPools!.push(pool); } for (const id of solidlyOf.get(s.exchange)!) if (!hint.solidlyVenueIds.includes(id)) hint.solidlyVenueIds.push(id); }
         else if (s.exchange === WOOFI_SOURCE && woofi.length) { hint.woofiVenueIds ??= []; for (const v of woofi) if (!hint.woofiVenueIds.includes(v.id)) hint.woofiVenueIds.push(v.id); }
         else if (v2Names.has(s.exchange)) hint.v2 = true;
         else return null;
       }
     }
     return hint;
+  };
+}
+
+const withoutLaterDeployments = (v: SolidlyVenueSpec): SolidlyVenueSpec => { const { slipstreamMore: _later, ...rest } = v; return rest; };
+
+/**
+ * The later Slipstream deployments worth searching for a hint. None when the finder named no Slipstream venue. When it
+ * named some and gave their pool addresses, only the deployments whose factory is the one a named pool reports (asked on
+ * the hosts, at one block); a pool of a factory we do not list keeps none of them here, and the widening step covers it.
+ * Any failure keeps every deployment.
+ */
+async function laterDeploymentsFor(v: SolidlyVenueSpec, hint: RouteHint, readers: V2Readers): Promise<SolidlyVenueSpec> {
+  if (!v.slipstreamMore) return v;
+  if (hint.clNamed === false) return withoutLaterDeployments(v);
+  if (!hint.clPools?.length) return v;
+  try {
+    const block = await readers.head(v.rpcs);
+    const factories = new Set<string>();
+    for (const pool of hint.clPools) {
+      const raw = await readers.call(v.rpcs, pool, FACTORY_SELECTOR, block);
+      if (!/^0x[0-9a-fA-F]{64}$/.test(raw)) return v;
+      factories.add("0x" + raw.slice(-40).toLowerCase());
+    }
+    const keep = v.slipstreamMore.filter(c => factories.has(c.factory.toLowerCase()));
+    return keep.length ? { ...v, slipstreamMore: keep } : withoutLaterDeployments(v);
+  } catch { return v; }
+}
+
+/**
+ * Readers that remember each answer for one search: the head per host list, the chain id, and each (to, data, block).
+ * Every answer was already agreed by the underlying readers; this only avoids asking the same question twice.
+ */
+function sharedReads(readers: V2Readers): V2Readers {
+  const memo = <T>(cache: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> => {
+    let p = cache.get(key);
+    if (!p) { p = read(); cache.set(key, p); p.catch(() => cache.delete(key)); }
+    return p;
+  };
+  const ids = new Map<string, Promise<number>>(), heads = new Map<string, Promise<number>>(), calls = new Map<string, Promise<string>>();
+  return {
+    chainId: rpcs => memo(ids, String(rpcs), () => readers.chainId(rpcs)),
+    head: rpcs => memo(heads, String(rpcs), () => readers.head(rpcs)),
+    call: (rpcs, to, data, block) => memo(calls, `${String(rpcs)}|${to.toLowerCase()}|${data}|${block}`, () => readers.call(rpcs, to, data, block)),
   };
 }
 
@@ -120,15 +176,20 @@ export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https:/
 export async function hintedRoute(hints: RouteHintReader, v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], woofiVenues: readonly WoofiVenueSpec[] = [], options: { parallel?: boolean } = {}): Promise<UnifiedRoute[]> {
   let hint: RouteHint | null = null;
   try { hint = await hints({ chainId, tokenIn, tokenOut, amountIn, v2Markets, v3Venues, solidlyVenues, woofiVenues }); } catch { hint = null; }
-  const whole = () => bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, readers, chainId, extraIntermediates, solidlyVenues, false, woofiVenues);
-  if (!hint) return whole();
+  if (!hint) return bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, readers, chainId, extraIntermediates, solidlyVenues, false, woofiVenues);
+  // The narrowed and the whole search share one head block and one answer per identical read, so a widening
+  // repeats nothing the narrowed search already agreed on. A failed read is forgotten, so a retry reads it again.
+  const shared = sharedReads(readers);
+  const whole = () => bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, shared, chainId, extraIntermediates, solidlyVenues, false, woofiVenues);
   const v3 = v3Venues.filter(v => v.chainId === chainId && hint!.v3VenueIds.includes(v.id));
   const v2 = hint.v2 ? v2Markets : [];
-  const solidly = solidlyVenues.filter(v => v.chainId === chainId && hint!.solidlyVenueIds.includes(v.id));
+  // A finder route that touched no Slipstream venue of ours cannot be a route through a later deployment, so those
+  // are left unread in the narrowed search (the whole-list widening still reads them).
+  const solidly = await Promise.all(solidlyVenues.filter(v => v.chainId === chainId && hint!.solidlyVenueIds.includes(v.id)).map(v => laterDeploymentsFor(v, hint!, shared)));
   const woofi = woofiVenues.filter(v => v.chainId === chainId && (hint!.woofiVenueIds ?? []).includes(v.id));
   const speculative = options.parallel ? whole() : null;
   speculative?.catch(() => undefined);
-  const narrowed = await bestRoute(v2, v3, tokenIn, tokenOut, amountIn, readers, chainId, hint.intermediates, solidly, true, woofi);
+  const narrowed = await bestRoute(v2, v3, tokenIn, tokenOut, amountIn, shared, chainId, hint.intermediates, solidly, true, woofi);
   const behind = hint.quotedOut !== undefined && narrowed.length > 0 && narrowed[0].amountOut * 10_000n < hint.quotedOut * (10_000n - WIDEN_BELOW_HINT_BPS);
   if (narrowed.length && !behind) return narrowed;
   const all = await (speculative ?? whole());
