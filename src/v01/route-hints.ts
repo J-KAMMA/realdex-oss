@@ -25,7 +25,16 @@ export const KYBER_CHAINS: Readonly<Record<number, string>> = { 1: "ethereum", 1
 /** KyberSwap's names for the kinds of venue on our lists, matched on the venue or market ID. */
 const V3_SOURCES: [RegExp, string][] = [[/univ3/, "uniswapv3"], [/pancakev3/, "pancake-v3"]];
 const V2_SOURCES: [RegExp, string][] = [[/univ2/, "uniswap"], [/sushiv2/, "sushiswap"], [/baseswap/, "baseswap"], [/quickv2/, "quickswap"], [/pancakev2/, "pancake"], [/joev1/, "traderjoe"], [/pangolin/, "pangolin"]];
-const SOLIDLY_SOURCES: [RegExp, string[]][] = [[/aerodrome/, ["aerodrome", "aerodrome-cl"]], [/velodrome/, ["velodrome-v2", "velodrome-cl"]]];
+// Kyber's ids for the venues we can build: Aerodrome and Velodrome V2 classic pools and their Slipstream pools.
+// ("aerodrome-slipstream" and "velodrome-slipstream" are the plain names; Kyber itself says "-cl".) Ids we cannot
+// build are deliberately absent: Kyber also routes through "aero-cl", "aerodrome-cl-2/-3", "velodrome-cl-2/-3" and
+// "aero-v2-*", which are other pools than the ones on our list. A route that names one of them gives no hint and the
+// whole list is searched; mapping them here narrowed the search to a venue that cannot reach that pool, and the
+// narrowed search then returned a poor route instead of the best one (Optimism ETH to USDC: 785 USDC, not 1660).
+const SOLIDLY_SOURCES: [RegExp, string[]][] = [
+  [/aerodrome/, ["aerodrome", "aerodrome-cl", "aerodrome-slipstream"]],
+  [/velodrome/, ["velodrome-v2", "velodrome-cl", "velodrome-slipstream"]],
+];
 const sourceOf = (table: [RegExp, string][], id: string) => table.find(([re]) => re.test(id))?.[1] ?? null;
 
 export const KYBER_HINT_TIMEOUT_MS = 2_500;

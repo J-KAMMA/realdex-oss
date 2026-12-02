@@ -9,6 +9,7 @@ import {
   type AcrossAsset, type AcrossChain, type AcrossDepositPlan, type AcrossQuote, type AcrossQuoteReader, type AcrossStateRecord,
 } from "./across";
 import type { V2MarketSpec } from "./uniswap-v2-market";
+import { buildSolidlySwapPlan, revalidateSolidlySwapPlan, type SolidlySwapPlan, type SolidlyVenueSpec } from "./solidly-route";
 import { hintedRoute, type RouteHintReader } from "./route-hints";
 import { V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, buildV2RoutePlan, revalidateV2RoutePlan, type V2Readers, type V2RoutePlan } from "./v2-route";
 import { bestRoute, buildV3SplitSwapPlan, buildV3SwapPlan, revalidateV3SplitSwapPlan, revalidateV3SwapPlan, type UnifiedRoute, type V3SplitSwapPlan, type V3SwapPlan, type V3VenueSpec } from "./v3-route";
@@ -176,6 +177,8 @@ export type PlanCrosschainInput = {
   account?: string;
   v2Markets: readonly V2MarketSpec[];
   v3Venues: readonly V3VenueSpec[];
+  /** Solidly-style venues (Aerodrome, Velodrome), with their Slipstream pools; omitted, none is searched. */
+  solidlyVenues?: readonly SolidlyVenueSpec[];
   readers: V2Readers;
   /** Circle's fee table for this route, or a function that reads it. Defaults to Iris. */
   fees?: CctpFees | ((from: CctpV2Chain, to: CctpV2Chain) => Promise<CctpFees>);
@@ -204,6 +207,7 @@ export type PlanCrosschainInput = {
  */
 export async function planCrosschain(input: PlanCrosschainInput): Promise<CrosschainPlan> {
   const { from, to, v2Markets, v3Venues, readers } = input;
+  const solidlyVenues = input.solidlyVenues ?? [];
   const slippageBps = input.slippageBps ?? CROSSCHAIN_DEFAULT_SLIPPAGE_BPS;
   const approvalStepSignatures = input.atomicBatch ? 1 : 2;
   checkSlippage(slippageBps);
@@ -228,7 +232,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   const routesOn = (chainId: number, a: string, b: string, amount: bigint): Promise<UnifiedRoute[]> => {
     const key = `${chainId}:${a}:${b}:${amount}`;
     let quote = routeQuotes.get(key);
-    if (!quote) { quote = (input.routeHints ? hintedRoute(input.routeHints, v2Markets, v3Venues, a, b, amount, readers, chainId) : bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId)).catch(() => [] as UnifiedRoute[]); routeQuotes.set(key, quote); }
+    if (!quote) { quote = (input.routeHints ? hintedRoute(input.routeHints, v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues) : bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues)).catch(() => [] as UnifiedRoute[]); routeQuotes.set(key, quote); }
     return quote;
   };
   const gasWeiOf = async (chainId: number, rpcs: readonly string[]): Promise<bigint | null> => {
@@ -237,7 +241,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     if (!input.readGasPrice) return null;
     try { const p = await input.readGasPrice(rpcs); return p > 0n ? p : null; } catch { return null; }
   };
-  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? [];
+  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? solidlyVenues.find(v => v.chainId === chainId)?.rpcs ?? [];
   /** native gas (wei) -> `token` base units on `chainId`, through the wrapped native token's best on-list route; null if there is none. */
   const nativeToToken = async (chainId: number, token: string, wei: bigint): Promise<bigint | null> => {
     const w = wrapped(chainId);
@@ -506,9 +510,9 @@ export function practicalCandidates(plan: CrosschainPlan): CrosschainPlan {
 export type StepCall = { to: string; data: string; value: bigint };
 export type StepApproval = StepCall & { token: string; spender: string; amount: bigint };
 export type BuiltStep<P> = { chainId: number; calls: StepCall[]; approval?: StepApproval; expectedOut: bigint; minOut: bigint; plan: P };
-export type SwapStepPlan = { kind: "v2"; plan: V2RoutePlan } | { kind: "v3"; plan: V3SwapPlan } | { kind: "v3split"; plan: V3SplitSwapPlan } | { kind: "none" };
+export type SwapStepPlan = { kind: "v2"; plan: V2RoutePlan } | { kind: "v3"; plan: V3SwapPlan } | { kind: "v3split"; plan: V3SplitSwapPlan } | { kind: "solidly"; plan: SolidlySwapPlan } | { kind: "none" };
 
-export type SwapStepInput = { chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; /** Receives the swap output. */ recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; /** A route from planning to build and re-prove; omitted, the best route is quoted afresh. */ route?: UnifiedRoute };
+export type SwapStepInput = { chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; /** Receives the swap output. */ recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; /** Solidly-style venues, searched with the others; omitted, none. */ solidlyVenues?: readonly SolidlyVenueSpec[]; /** A route from planning to build and re-prove; omitted, the best route is quoted afresh. */ route?: UnifiedRoute };
 
 /** Re-quotes on `amountIn`, builds the plan with the existing builders, revalidates it and returns the call(s). */
 export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<SwapStepPlan>> {
@@ -517,7 +521,8 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
   if (typeof input.amountIn !== "bigint" || input.amountIn <= 0n) bad();
   if (!V2_EXECUTION_CHAIN_IDS.includes(input.chainId)) throw new Error("CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED");
   const tokenIn = norm(input.tokenIn), tokenOut = norm(input.tokenOut), recipient = norm(input.recipient);
-  const routes = await bestRoute(input.v2Markets, input.v3Venues, tokenIn, tokenOut, input.amountIn, input.readers, input.chainId);
+  const solidlyVenues = input.solidlyVenues ?? [];
+  const routes = await bestRoute(input.v2Markets, input.v3Venues, tokenIn, tokenOut, input.amountIn, input.readers, input.chainId, [], solidlyVenues);
   // A hinted route is honoured only if the fresh quote still lists it; otherwise the best fresh route is used.
   const route = (input.route && routes.find(r => r.id === input.route!.id)) || routes[0];
   if (!route) throw new Error("CROSSCHAIN_NO_ROUTE");
@@ -529,6 +534,15 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
     const plan = await buildV2RoutePlan({ legs: legs as V2MarketSpec[], tokenIn, amountIn, slippageBps, recipient, nowSeconds, readers });
     await revalidateV2RoutePlan(plan, readers);
     return { chainId: plan.chainId, calls: [{ to: plan.swap.to, data: plan.swap.data, value: 0n }], approval: approvalCall(plan.approval.token, plan.approval.spender, plan.approval.amount), expectedOut: plan.expectedOut, minOut: plan.amountOutMin, plan: { kind: "v2", plan } };
+  }
+  if (route.planner.kind === "solidly") {
+    const planner = route.planner;
+    const venue = solidlyVenues.find(v => v.id === planner.venueId && v.chainId === input.chainId);
+    if (!venue) throw new Error("CROSSCHAIN_ROUTE_UNKNOWN");
+    // Approves exactly amountIn to the router that the route needs (the classic Router or the Slipstream SwapRouter), then re-proves every pool at a fresh agreed block.
+    const plan = await buildSolidlySwapPlan({ venue, routes: planner.routes, amountIn, slippageBps, recipient, nowSeconds, readers });
+    await revalidateSolidlySwapPlan(plan, readers, nowSeconds);
+    return { chainId: plan.chainId, calls: [{ to: plan.swap.to, data: plan.swap.data, value: 0n }], approval: approvalCall(plan.approval.token, plan.approval.spender, plan.approval.amount), expectedOut: plan.expectedOut, minOut: plan.amountOutMin, plan: { kind: "solidly", plan } };
   }
   if (route.planner.kind === "v3split") {
     const planner = route.planner;
@@ -548,7 +562,7 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
 }
 
 /** Step 1 (skipped when tokenIn is already USDC): swap tokenIn for the source chain's USDC into the user's own account. */
-export function buildSourceSwapStep(input: { chainId: number; tokenIn: string; amountIn: bigint; account: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; route?: UnifiedRoute; /** The token the next bridge carries (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
+export function buildSourceSwapStep(input: { chainId: number; tokenIn: string; amountIn: bigint; account: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues?: readonly SolidlyVenueSpec[]; route?: UnifiedRoute; /** The token the next bridge carries (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
   const token = input.bridgeToken ?? CCTP_V2_CHAINS[input.chainId]?.usdc;
   if (!token) throw new Error("CROSSCHAIN_BRIDGE_UNSUPPORTED");
   return buildSwapStep({ ...input, tokenOut: token, recipient: input.account });
@@ -587,12 +601,12 @@ export function usdcMintedFromLogs(logs: ReadonlyArray<{ address: string; topics
  * Step 4 (skipped when tokenOut is USDC; then an empty step returns the amount unchanged): re-quotes
  * on the ACTUAL minted amount, re-applies slippage, builds and revalidates the swap into `recipient`.
  */
-export async function buildDestinationSwapStep(input: { chainId: number; tokenOut: string; mintedAmount: bigint; recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; route?: UnifiedRoute; /** The token the bridge delivered (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
+export async function buildDestinationSwapStep(input: { chainId: number; tokenOut: string; mintedAmount: bigint; recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues?: readonly SolidlyVenueSpec[]; route?: UnifiedRoute; /** The token the bridge delivered (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
   const bridged = input.bridgeToken ?? CCTP_V2_CHAINS[input.chainId]?.usdc;
   if (!bridged) throw new Error("CROSSCHAIN_BRIDGE_UNSUPPORTED");
   if (typeof input.mintedAmount !== "bigint" || input.mintedAmount <= 0n) bad();
   if (norm(input.tokenOut) === norm(bridged)) return { chainId: input.chainId, calls: [], expectedOut: input.mintedAmount, minOut: input.mintedAmount, plan: { kind: "none" } };
-  return buildSwapStep({ chainId: input.chainId, tokenIn: bridged, tokenOut: input.tokenOut, amountIn: input.mintedAmount, recipient: input.recipient, slippageBps: input.slippageBps, nowSeconds: input.nowSeconds, readers: input.readers, v2Markets: input.v2Markets, v3Venues: input.v3Venues, route: input.route });
+  return buildSwapStep({ chainId: input.chainId, tokenIn: bridged, tokenOut: input.tokenOut, amountIn: input.mintedAmount, recipient: input.recipient, slippageBps: input.slippageBps, nowSeconds: input.nowSeconds, readers: input.readers, v2Markets: input.v2Markets, v3Venues: input.v3Venues, solidlyVenues: input.solidlyVenues, route: input.route });
 }
 
 /**

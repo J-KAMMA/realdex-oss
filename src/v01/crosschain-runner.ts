@@ -12,6 +12,7 @@ import {
 import type { V2MarketSpec } from "./uniswap-v2-market";
 import type { V2Readers } from "./v2-route";
 import type { V3VenueSpec } from "./v3-route";
+import type { SolidlyVenueSpec } from "./solidly-route";
 
 // Executes a chosen crosschain candidate step by step and resumes from a saved CrosschainState.
 // The wallet is injected, so the RealDEX screen and the Hub wallet can both drive it. Before every
@@ -58,6 +59,8 @@ export type RunCrosschainInput = {
   readers: RunnerReaders;
   v2Markets: readonly V2MarketSpec[];
   v3Venues: readonly V3VenueSpec[];
+  /** Solidly-style venues the plan was searched with (Aerodrome, Velodrome); a route that names one needs it here to be built. */
+  solidlyVenues?: readonly SolidlyVenueSpec[];
   /** Circle's fee table; needed only by CCTP candidates. */
   fees?: CctpFees | (() => Promise<CctpFees>);
   /** Across candidates: how a fresh quote is read right before the deposit, and how long one run waits for the relayer (the deadline itself is chain time and ends the wait for good). */
@@ -95,6 +98,7 @@ const defaultSleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 export async function runCrosschain(input: RunCrosschainInput): Promise<CrosschainState> {
   const { plan, candidate, wallet, readers, v2Markets, v3Venues } = input;
+  const solidlyVenues = input.solidlyVenues ?? [];
   const sleep = input.sleep ?? defaultSleep;
   const pollMs = input.receiptPollMs ?? 3_000, timeoutMs = input.receiptTimeoutMs ?? 10 * 60_000;
   const req = plan.request;
@@ -112,7 +116,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   const acr = candidate.kind === "across" ? candidate.stages.across ?? null : null;
   const aSrc = ACROSS_CHAINS[req.fromChainId], aDst = ACROSS_CHAINS[req.toChainId];
   const src: CctpV2Chain | undefined = CCTP_V2_CHAINS[req.fromChainId], dst: CctpV2Chain | undefined = CCTP_V2_CHAINS[req.toChainId];
-  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? ACROSS_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? [];
+  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? ACROSS_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? solidlyVenues.find(v => v.chainId === chainId)?.rpcs ?? [];
   const slippageBps = req.slippageBps;
   let burnPlanInMemory: CctpBurnPlan | null = null;
 
@@ -229,7 +233,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   async function buildFor(i: number): Promise<BuiltStep<unknown>> {
     const step = state.steps[i];
     const nowSeconds = await now();
-    const common = { slippageBps, nowSeconds, readers, v2Markets, v3Venues };
+    const common = { slippageBps, nowSeconds, readers, v2Markets, v3Venues, solidlyVenues };
     switch (step.kind) {
       case "wrap": {
         // The wrapped token comes from the constant table only, never from the state or the plan.

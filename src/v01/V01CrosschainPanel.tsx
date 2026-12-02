@@ -9,6 +9,8 @@ import { liveGasPriceReader, parseCrosschainState, planCrosschain, practicalCand
 import { liveReceiptReader, runCrosschain, type CrosschainWallet } from "./crosschain-runner";
 import marketListExample from "./market-list.example.json";
 import v3VenuesExample from "./v3-venues.example.json";
+import solidlyVenuesExample from "./solidly-venues.example.json";
+import { parseSolidlyVenues } from "./solidly-route";
 
 // The best way to get token B on chain Y from token A on chain X: optional swap to USDC,
 // Circle CCTP (standard or fast), optional swap from USDC, ranked by what the recipient
@@ -21,6 +23,7 @@ const NAMES: Record<number, string> = { 1: "Ethereum", 10: "Optimism", 130: "Uni
 const STATE_KEY = "realdex.crosschain.v1";
 const MARKETS: V2MarketSpec[] = parseMarketList(marketListExample);
 const V3 = parseV3Venues(v3VenuesExample);
+const SOLIDLY = parseSolidlyVenues(solidlyVenuesExample);
 const STEP_NAMES: Record<string, string> = { swap: "交換", "source-swap": "交換（→USDC）", burn: "送り出し", attestation: "Circle の証明", mint: "受け取り", "destination-swap": "交換（USDC→）", "across-deposit": "送り出し（Across）", "across-fill": "Across（中継者）の受け渡し" };
 const networkOf = (chainId: number) => CCTP_V2_CHAINS[chainId]?.network ?? (ACROSS_CHAINS[chainId] ? "mainnet" : undefined);
 
@@ -71,7 +74,7 @@ export function V01CrosschainPanel(props: { wallet?: Eip1193 }) {
     const next = await planCrosschain({
       from: { chainId: fromId, token: tIn.address, amount: parseUnits(amount.trim(), tIn.decimals) },
       to: { chainId: toId, token: tOut.address }, recipient: me, account: me,
-      v2Markets: MARKETS, v3Venues: V3, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), across: {},
+      v2Markets: MARKETS, v3Venues: V3, solidlyVenues: SOLIDLY, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), across: {},
       slippageBps: Math.round(Number(slippage) * 100), nowSeconds: Math.floor(Date.now() / 1000),
     });
     const shown = practicalCandidates(next); setPlan(shown); setChoice(shown.candidates[0]?.id ?? "");
@@ -99,7 +102,7 @@ export function V01CrosschainPanel(props: { wallet?: Eip1193 }) {
     const final = await runCrosschain({
       plan: activePlan, candidate, state: resume, wallet: wallet(),
       readers: { ...liveV2Readers(), receipt: liveReceiptReader() },
-      v2Markets: MARKETS, v3Venues: V3, ...(cctp && from && to ? { fees: () => readCctpFees(from, to) } : {}),
+      v2Markets: MARKETS, v3Venues: V3, solidlyVenues: SOLIDLY, ...(cctp && from && to ? { fees: () => readCctpFees(from, to) } : {}),
       onState: (s) => { save(s); setState(s); },
       onStatus: (code, d) => setStatus(`${NAMES[d.chainId] ?? d.chainId} · ${STEP_NAMES[d.kind] ?? d.kind} · ${{ switch: "チェーンを切り替えてください", approve: "承認（今回の数量だけ）を確認してください", send: "ウォレットで確認してください", wait: "取り込み待ち", attest: "Circle の証明待ち（標準は十数分）", fill: "Across の中継者が届けるのを待っています", done: "完了" }[code]}`),
     });
@@ -111,7 +114,7 @@ export function V01CrosschainPanel(props: { wallet?: Eip1193 }) {
     const r = s.request;
     return planCrosschain({
       from: { chainId: r.fromChainId, token: r.tokenIn, amount: BigInt(r.amountIn) }, to: { chainId: r.toChainId, token: r.tokenOut },
-      recipient: r.recipient, account: r.account, v2Markets: MARKETS, v3Venues: V3, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(),
+      recipient: r.recipient, account: r.account, v2Markets: MARKETS, v3Venues: V3, solidlyVenues: SOLIDLY, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(),
       slippageBps: r.slippageBps, nowSeconds: Math.floor(Date.now() / 1000), across: {},
     });
   };
