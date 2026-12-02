@@ -73,7 +73,7 @@ const request = (over: Partial<Omit<PlanCrosschainInput, "to" | "from">> & { to?
   const { to, amount, ...rest } = over;
   return {
     from: { chainId: 1, token: USDC, amount: amount ?? 10_000n * E6 }, to: { chainId: 1, token: to ?? USDT }, recipient: RECIPIENT, account: ACCOUNT,
-    v2Markets: [market], v3Venues: [], psmVenues: [venue], readers: readers(), nowSeconds: NOW, ...rest,
+    v2Markets: [market], v3Venues: [], psmVenues: [venue], psmTwoHop: true, readers: readers(), nowSeconds: NOW, ...rest,
   };
 };
 
@@ -107,12 +107,31 @@ describe("planCrosschain with the PSM", () => {
     expect(top.fees.gas.units[1]).toBeGreaterThan(0n);
   });
 
+  it("with a non-zero tin the second hop is priced on what the PSM really pays, not on the zero-fee guess", async () => {
+    const tin = 10n ** 15n;
+    const plan = await planCrosschain(request({ readers: readers({ tin }) }));
+    const top = plan.candidates[0];
+    const paid = 10_000n * E18 - (10_000n * E18 * tin) / E18;
+    expect(top.firstRoute?.amountOut).toBe(paid);
+    expect(top.sourceRoute?.amountIn).toBe(paid);
+    expect(top.expectedOut).toBe(v2AmountOut(paid, rDai, rUsdt, 30));
+    expect(top.fees.sourcePoolFeeBps).toBe(10 + 30);
+  });
+
   it("with the PSM halted, or short of DAI, there is no route through it", async () => {
     for (const r of [readers({ tin: MAX }), readers({ buffer: 1n })]) {
       const plan = await planCrosschain(request({ readers: r }));
       expect(plan.candidates).toEqual([]);
       expect(plan.rejections.map(x => x.code)).toEqual(["CROSSCHAIN_NO_ROUTE"]);
     }
+  });
+
+  it("two hops are off unless asked for: the direct search alone, and no PSM reads for a pair that is not the PSM's", async () => {
+    const plan = await planCrosschain(request({ psmTwoHop: false }));
+    expect(plan.candidates).toEqual([]);
+    expect(plan.rejections.map(x => x.code)).toEqual(["CROSSCHAIN_NO_ROUTE"]);
+    const direct = await planCrosschain(request({ psmTwoHop: false, to: DAI }));
+    expect(direct.candidates[0].sourceRoute?.kind).toBe("psm");
   });
 
   it("without PSM venues, USDC to USDT finds nothing on this list", async () => {

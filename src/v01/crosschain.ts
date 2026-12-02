@@ -9,7 +9,7 @@ import {
   type AcrossAsset, type AcrossChain, type AcrossDepositPlan, type AcrossQuote, type AcrossQuoteReader, type AcrossStateRecord,
 } from "./across";
 import type { V2MarketSpec } from "./uniswap-v2-market";
-import { buildPsmSwapPlan, psmCounterparts, quotePsmVenues, revalidatePsmSwapPlan, type PsmRouteQuote, type PsmSwapPlan, type PsmVenueSpec } from "./psm-route";
+import { buildPsmSwapPlan, psmCounterparts, psmGuessOut, quotePsmVenues, revalidatePsmSwapPlan, type PsmRouteQuote, type PsmSwapPlan, type PsmVenueSpec } from "./psm-route";
 import { buildSolidlySwapPlan, revalidateSolidlySwapPlan, type SolidlySwapPlan, type SolidlyVenueSpec } from "./solidly-route";
 import { buildWoofiSwapPlan, revalidateWoofiSwapPlan, type WoofiSwapPlan, type WoofiVenueSpec } from "./woofi-route";
 import { buildDodoSwapPlan, revalidateDodoSwapPlan, type DodoSwapPlan, type DodoVenueSpec } from "./dodo-route";
@@ -195,6 +195,13 @@ export type PlanCrosschainInput = {
   dodoVenues?: readonly DodoVenueSpec[];
   /** Sky/Maker LitePSM venues (USDC for DAI or USDS); omitted, none is searched. */
   psmVenues?: readonly PsmVenueSpec[];
+  /**
+   * Also build same-chain two-hop candidates (the PSM first, then the best route from DAI onward) as
+   * steps psm-swap + swap. Off by default: on the listed Ethereum venues it never beat the best direct
+   * candidate (USDT, FRAX, LUSD, GHO, PYUSD, USDe, WETH, WBTC from 100k USDC), because the DAI and USDC
+   * hops of the ordinary two-hop pool routes are already searched, and it costs about two seconds more.
+   */
+  psmTwoHop?: boolean;
   readers: V2Readers;
   /** Circle's fee table for this route, or a function that reads it. Defaults to Iris. */
   fees?: CctpFees | ((from: CctpV2Chain, to: CctpV2Chain) => Promise<CctpFees>);
@@ -259,6 +266,14 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     return quote;
   };
   const outputToAccount = recipient === account;
+  // The second leg of a PSM two-hop is searched without the outside route hint: it adds one more outside request before the search starts, for a pair (DAI to the target) the finder is not asked about.
+  const plainQuotes = new Map<string, Promise<UnifiedRoute[]>>();
+  const plainRoutesOn = (chainId: number, a: string, b: string, amount: bigint): Promise<UnifiedRoute[]> => {
+    const key = `${chainId}:${a}:${b}:${amount}`;
+    let quote = plainQuotes.get(key);
+    if (!quote) { quote = bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, false, woofiVenues, undefined, psmVenues).catch(() => [] as UnifiedRoute[]); plainQuotes.set(key, quote); }
+    return quote;
+  };
   const gasWeiOf = async (chainId: number, rpcs: readonly string[]): Promise<bigint | null> => {
     const known = input.gasPrices?.[chainId];
     if (known !== undefined) return known > 0n ? known : null;
@@ -281,17 +296,26 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   if (from.chainId === to.chainId) {
     if (tokenIn === tokenOut) return reject("CROSSCHAIN_SAME_TOKEN");
     if (!V2_EXECUTION_CHAIN_IDS.includes(from.chainId)) return reject("CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED");
-    const routes = (await routesOn(from.chainId, tokenIn, tokenOut, from.amount, outputToAccount)).slice(0, MAX_SAME_CHAIN_CANDIDATES);
-    // Two hops through the PSM: its output (read on chain, exact) feeds the best route onward to tokenOut. The direct PSM pair is already a route above.
+    // Two hops through the PSM: its output (read on chain, exact) feeds the best route onward to tokenOut.
+    // Skipped when tokenOut is itself one PSM hop away (the direct hop is already a route), and run beside the
+    // direct search, not after it, so the extra reads add no waiting.
     const psmHere = psmVenues.filter(v => v.chainId === from.chainId);
-    const composites: { first: UnifiedRoute; second: UnifiedRoute }[] = [];
-    if (psmHere.length) {
-      const firsts = (await Promise.all(psmCounterparts(psmHere, tokenIn).filter(x => x !== tokenOut).map(x => quotePsmVenues(psmHere, tokenIn, x, from.amount, readers).catch(() => [] as PsmRouteQuote[])))).flat();
-      const seconds = await Promise.all(firsts.map(q => routesOn(from.chainId, q.tokenOut, tokenOut, q.amountOut, outputToAccount)));
-      firsts.forEach((first, i) => { const second = seconds[i][0]; if (second && second.kind !== "psm" && second.amountOut > 0n) composites.push({ first: unifyPsmQuote(first), second }); });
-      composites.sort((x, y) => (x.second.amountOut === y.second.amountOut ? 0 : x.second.amountOut > y.second.amountOut ? -1 : 1));
-      composites.length = Math.min(composites.length, 2);
-    }
+    const viaPsm = async (): Promise<{ first: UnifiedRoute; second: UnifiedRoute }[]> => {
+      // USDS stays out of the two-hop search: no listed pool trades it against the usual targets, and each hop costs a full search.
+      const reachable = psmCounterparts(psmHere, tokenIn);
+      const hops = reachable.filter(x => !psmHere.some(v => v.usds && v.usds.token.toLowerCase() === x));
+      if (!hops.length || reachable.includes(tokenOut)) return [];
+      // The search for the next hop starts on the zero-fee amount while the PSM is read; it is shared (by amount) with the real one when the fee is zero.
+      for (const x of hops) { const guess = psmGuessOut(psmHere, tokenIn, x, from.amount); if (guess !== null) void plainRoutesOn(from.chainId, x, tokenOut, guess); }
+      const firsts = (await Promise.all(hops.map(x => quotePsmVenues(psmHere, tokenIn, x, from.amount, readers).catch(() => [] as PsmRouteQuote[])))).flat();
+      const seconds = await Promise.all(firsts.map(q => plainRoutesOn(from.chainId, q.tokenOut, tokenOut, q.amountOut)));
+      const found: { first: UnifiedRoute; second: UnifiedRoute }[] = [];
+      firsts.forEach((first, i) => { const second = seconds[i][0]; if (second && second.kind !== "psm" && second.amountOut > 0n) found.push({ first: unifyPsmQuote(first), second }); });
+      found.sort((x, y) => (x.second.amountOut === y.second.amountOut ? 0 : x.second.amountOut > y.second.amountOut ? -1 : 1));
+      return found.slice(0, 2);
+    };
+    const [direct, composites] = await Promise.all([routesOn(from.chainId, tokenIn, tokenOut, from.amount, outputToAccount), psmHere.length && input.psmTwoHop === true ? viaPsm().catch(() => []) : Promise.resolve([])]);
+    const routes = direct.slice(0, MAX_SAME_CHAIN_CANDIDATES);
     if (!routes.length && !composites.length) return reject("CROSSCHAIN_NO_ROUTE");
     const gasPrice = await gasWeiOf(from.chainId, rpcsFor(from.chainId));
     const out: CrosschainCandidate[] = [];

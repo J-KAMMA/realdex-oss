@@ -2,7 +2,7 @@ import { Interface } from "ethers";
 import { describe, expect, it } from "vitest";
 import type { V2Readers } from "./v2-route";
 import { bestRoute } from "./v3-route";
-import { buildPsmSwapPlan, parsePsmVenues, psmBuyCost, psmCounterparts, psmGemForBuy, psmSellOut, quotePsmVenues, revalidatePsmSwapPlan, type PsmSwapPlan, type PsmVenueSpec } from "./psm-route";
+import { buildPsmSwapPlan, parsePsmVenues, psmBuyCost, psmCounterparts, psmGuessOut, psmGemForBuy, psmSellOut, quotePsmVenues, revalidatePsmSwapPlan, type PsmSwapPlan, type PsmVenueSpec } from "./psm-route";
 import venuesExample from "./psm-venues.example.json";
 
 const venue = parsePsmVenues(venuesExample)[0];
@@ -88,6 +88,16 @@ describe("parsePsmVenues", () => {
     expect(psmCounterparts([venue], USDC).sort()).toEqual([DAI, USDS].sort());
     expect(psmCounterparts([venue], DAI)).toEqual([USDC]);
     expect(psmCounterparts([venue], USDT)).toEqual([]);
+  });
+});
+
+describe("psmGuessOut", () => {
+  it("is the zero-fee amount for a PSM hop, and null for any other pair", () => {
+    expect(psmGuessOut([venue], USDC, DAI, 10_000n * E6)).toBe(10_000n * E18);
+    expect(psmGuessOut([venue], DAI, USDC, 10_000n * E18)).toBe(10_000n * E6);
+    expect(psmGuessOut([venue], USDC, USDS, 5n)).toBe(5n * 10n ** 12n);
+    expect(psmGuessOut([venue], USDC, USDT, 5n)).toBeNull();
+    expect(psmGuessOut([venue], DAI, USDC, 1n)).toBeNull();
   });
 });
 

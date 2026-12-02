@@ -110,6 +110,16 @@ export function psmCounterparts(venues: readonly Pick<PsmVenueSpec, "gem" | "dai
   return [...out];
 }
 
+/**
+ * What a PSM hop would deliver at zero fee for a six-decimal gem (USDC): a guess, used only to start the
+ * search for the next hop while the PSM is still being read. The quote's own amount decides; a search
+ * started on a wrong guess is simply not used. null for a pair that is not one hop of these venues.
+ */
+export function psmGuessOut(venues: readonly Pick<PsmVenueSpec, "psm" | "gem" | "dai" | "usds">[], tokenIn: string, tokenOut: string, amountIn: bigint): bigint | null {
+  for (const v of venues) { const k = classify(v, tokenIn, tokenOut); if (k) { const g = k.side === "sell" ? amountIn * 10n ** 12n : amountIn / 10n ** 12n; return g > 0n ? g : null; } }
+  return null;
+}
+
 /** The fee the contract charges is floored; both formulas are the contract's own. */
 export const psmSellOut = (gemAmount: bigint, to18: bigint, tin: bigint): bigint => { const gross = gemAmount * to18; return gross - (tin > 0n ? gross * tin / WAD : 0n); };
 export const psmBuyCost = (gemAmount: bigint, to18: bigint, tout: bigint): bigint => { const gross = gemAmount * to18; return gross + (tout > 0n ? gross * tout / WAD : 0n); };

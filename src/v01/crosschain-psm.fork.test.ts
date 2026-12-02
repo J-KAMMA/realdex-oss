@@ -85,7 +85,7 @@ describe("USDC, DAI, USDS and USDT through the Sky LitePSM, planned and run on a
   afterAll(() => { anvil?.kill("SIGTERM"); });
 
   const plan = async (tokenIn: string, tokenOut: string, amount: bigint, recipient: string, lists: "all" | "psm-only" = "all"): Promise<CrosschainPlan> =>
-    planCrosschain({ from: { chainId: 1, token: tokenIn, amount }, to: { chainId: 1, token: tokenOut }, recipient, account, v2Markets: lists === "all" ? v2Markets : [], v3Venues: lists === "all" ? v3Venues : [], solidlyVenues, psmVenues, readers, nowSeconds: await chainTime() });
+    planCrosschain({ from: { chainId: 1, token: tokenIn, amount }, to: { chainId: 1, token: tokenOut }, recipient, account, v2Markets: lists === "all" ? v2Markets : [], v3Venues: lists === "all" ? v3Venues : [], solidlyVenues, psmVenues, psmTwoHop: true, readers, nowSeconds: await chainTime() });
 
   const run = async (p: CrosschainPlan, chosen: CrosschainCandidate, lists: "all" | "psm-only" = "all") => {
     const sent: { to: string; data: string; value: bigint }[] = [];
