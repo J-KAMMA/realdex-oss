@@ -155,7 +155,7 @@ describe("Kyber's route hints and the PSM", () => {
   it("asks for lite-psm and maps its answer to the PSM venue", async () => {
     const urls: string[] = [];
     const hint = await kyberRouteHints(answer(route("lite-psm", USDC, DAI), urls))(query);
-    expect(hint).toEqual({ v3VenueIds: [], v2: false, solidlyVenueIds: [], intermediates: [], psmVenueIds: ["eth-lite-psm"] });
+    expect(hint).toEqual({ v3VenueIds: [], v2: false, solidlyVenueIds: [], intermediates: [], clNamed: false, clPools: [], psmVenueIds: ["eth-lite-psm"] });
     expect(urls[0]).toContain("includedSources=lite-psm");
   });
   it("gives no hint for Kyber's other Maker ids, which are not this venue", async () => {
@@ -167,7 +167,7 @@ describe("Kyber's route hints and the PSM", () => {
     expect(urls).toEqual([]);
   });
   it("hintedRoute keeps the PSM in the narrowed search even when the finder named another venue", async () => {
-    const routes = await hintedRoute(async () => ({ v3VenueIds: [], v2: true, solidlyVenueIds: [], intermediates: [] }), [market], [], USDC, DAI, 10_000n * E6, readers(), 1, [], [], [venue]);
+    const routes = await hintedRoute(async () => ({ v3VenueIds: [], v2: true, solidlyVenueIds: [], intermediates: [] }), [market], [], USDC, DAI, 10_000n * E6, readers(), 1, [], [], [], {}, undefined, [venue]);
     expect(routes[0].kind).toBe("psm");
     expect(routes[0].amountOut).toBe(10_000n * E18);
   });

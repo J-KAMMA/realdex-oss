@@ -292,7 +292,7 @@ describe("buildPsmSwapPlan and revalidatePsmSwapPlan", () => {
 
 describe("the PSM in the unified list", () => {
   it("lists the PSM beside other venues and ranks it by amount out", async () => {
-    const routes = await bestRoute([], [], USDC, DAI, 10_000n * E6, readersFor(fresh()), 1, [], [], false, [venue]);
+    const routes = await bestRoute([], [], USDC, DAI, 10_000n * E6, readersFor(fresh()), 1, [], [], false, [], undefined, [venue]);
     expect(routes.map(r => r.id)).toEqual(["psm:eth-lite-psm:sell-dai"]);
     expect(routes[0].kind).toBe("psm");
     expect(routes[0].best).toBe(true);
@@ -300,7 +300,7 @@ describe("the PSM in the unified list", () => {
     expect(routes[0].planner).toMatchObject({ kind: "psm", venueId: "eth-lite-psm", path: [USDC, DAI], fees: [0] });
   });
   it("is absent when the PSM fails closed, and on other chains", async () => {
-    expect(await bestRoute([], [], USDC, DAI, 10_000n * E6, readersFor({ ...fresh(), tin: MAX }), 1, [], [], false, [venue])).toEqual([]);
-    expect(await bestRoute([], [], USDC, DAI, 10_000n * E6, readersFor(fresh()), 8453, [], [], false, [venue])).toEqual([]);
+    expect(await bestRoute([], [], USDC, DAI, 10_000n * E6, readersFor({ ...fresh(), tin: MAX }), 1, [], [], false, [], undefined, [venue])).toEqual([]);
+    expect(await bestRoute([], [], USDC, DAI, 10_000n * E6, readersFor(fresh()), 8453, [], [], false, [], undefined, [venue])).toEqual([]);
   });
 });
