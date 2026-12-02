@@ -15,6 +15,7 @@ import type { V3VenueSpec } from "./v3-route";
 import type { SolidlyVenueSpec } from "./solidly-route";
 import type { WoofiVenueSpec } from "./woofi-route";
 import type { DodoVenueSpec } from "./dodo-route";
+import type { PsmVenueSpec } from "./psm-route";
 
 // Executes a chosen crosschain candidate step by step and resumes from a saved CrosschainState.
 // The wallet is injected, so the RealDEX screen and the Hub wallet can both drive it. Before every
@@ -67,6 +68,8 @@ export type RunCrosschainInput = {
   woofiVenues?: readonly WoofiVenueSpec[];
   /** DODO V2 venues the plan was searched with; a route that names one needs it here to be built. */
   dodoVenues?: readonly DodoVenueSpec[];
+  /** Sky/Maker LitePSM venues the plan was searched with; a route that names one needs it here to be built. */
+  psmVenues?: readonly PsmVenueSpec[];
   /** Circle's fee table; needed only by CCTP candidates. */
   fees?: CctpFees | (() => Promise<CctpFees>);
   /** Across candidates: how a fresh quote is read right before the deposit, and how long one run waits for the relayer (the deadline itself is chain time and ends the wait for good). */
@@ -118,6 +121,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   const solidlyVenues = input.solidlyVenues ?? [];
   const woofiVenues = input.woofiVenues ?? [];
   const dodoVenues = input.dodoVenues ?? [];
+  const psmVenues = input.psmVenues ?? [];
   const sleep = input.sleep ?? defaultSleep;
   const pollMs = input.receiptPollMs ?? 3_000, timeoutMs = input.receiptTimeoutMs ?? 10 * 60_000;
   const req = plan.request;
@@ -253,7 +257,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
     const step = state.steps[i];
     const nowSeconds = await now();
     // `sender` is the account that signs every step; DODO's proxy pays its sender, so it is used only where the output goes to that account.
-    const common = { slippageBps, nowSeconds, readers, v2Markets, v3Venues, solidlyVenues, woofiVenues, dodoVenues, sender: req.account };
+    const common = { slippageBps, nowSeconds, readers, v2Markets, v3Venues, solidlyVenues, woofiVenues, dodoVenues, psmVenues, sender: req.account };
     switch (step.kind) {
       case "wrap": {
         // The wrapped token comes from the constant table only, never from the state or the plan.
@@ -261,7 +265,21 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
         if (!w || req.nativeIn !== true || step.chainId !== req.fromChainId || lc(w) !== lc(req.tokenIn)) return fail("CROSSCHAIN_STATE_INVALID");
         return { chainId: step.chainId, calls: [{ to: getAddress(w), data: WRAP_DATA, value: req.amountIn }], expectedOut: req.amountIn, minOut: req.amountIn, plan: undefined };
       }
-      case "swap": return buildSwapStep({ ...common, chainId: step.chainId, tokenIn: req.tokenIn, tokenOut: req.tokenOut, amountIn: req.amountIn, recipient: req.recipient, route: candidate.sourceRoute ?? undefined });
+      case "psm-swap": {
+        // The PSM hop of a two-hop swap: the user's own account receives the stable token, which the next step carries on.
+        const first = candidate.firstRoute;
+        if (!first || state.steps[i + 1]?.kind !== "swap" || lc(first.tokenIn) !== lc(req.tokenIn)) return fail("CROSSCHAIN_STATE_INVALID");
+        return buildSwapStep({ ...common, chainId: step.chainId, tokenIn: req.tokenIn, tokenOut: first.tokenOut, amountIn: req.amountIn, recipient: req.account, route: first });
+      }
+      case "swap": {
+        const p = firstIndex("psm-swap"), first = candidate.firstRoute;
+        if (p >= 0) {
+          // Second hop: exactly what the PSM hop delivered, read from its receipt.
+          if (!first || p !== i - 1) return fail("CROSSCHAIN_STATE_INVALID");
+          return buildSwapStep({ ...common, chainId: step.chainId, tokenIn: first.tokenOut, tokenOut: req.tokenOut, amountIn: BigInt(state.steps[p].amountOut ?? fail("CROSSCHAIN_STATE_INVALID")), recipient: req.recipient, route: candidate.sourceRoute ?? undefined });
+        }
+        return buildSwapStep({ ...common, chainId: step.chainId, tokenIn: req.tokenIn, tokenOut: req.tokenOut, amountIn: req.amountIn, recipient: req.recipient, route: candidate.sourceRoute ?? undefined });
+      }
       case "source-swap": return buildSourceSwapStep({ ...common, chainId: step.chainId, tokenIn: req.tokenIn, amountIn: req.amountIn, account: req.account, route: candidate.sourceRoute ?? undefined, ...(acr ? { bridgeToken: acr.sourceToken } : {}) });
       case "burn": {
         if (!src || !dst || !state.speed) return fail("CROSSCHAIN_STATE_INVALID");
@@ -323,7 +341,13 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
         if (!wrapProven(receipt.logs, wrappedToken, req.account, req.amountIn)) fail("CROSSCHAIN_OUTPUT_UNREADABLE");
         return { amountIn: req.amountIn, amountOut: req.amountIn };
       }
-      case "swap": { const out = receivedFromLogs(receipt.logs, req.tokenOut, req.recipient); if (out <= 0n) fail("CROSSCHAIN_OUTPUT_UNREADABLE"); return { amountIn: req.amountIn, amountOut: out }; }
+      case "psm-swap": { const first = candidate.firstRoute; if (!first) return fail("CROSSCHAIN_STATE_INVALID"); const out = receivedFromLogs(receipt.logs, first.tokenOut, req.account); if (out <= 0n) fail("CROSSCHAIN_OUTPUT_UNREADABLE"); return { amountIn: req.amountIn, amountOut: out }; }
+      case "swap": {
+        const p = firstIndex("psm-swap");
+        const out = receivedFromLogs(receipt.logs, req.tokenOut, req.recipient);
+        if (out <= 0n) fail("CROSSCHAIN_OUTPUT_UNREADABLE");
+        return { amountIn: p >= 0 ? BigInt(state.steps[p].amountOut ?? fail("CROSSCHAIN_STATE_INVALID")) : req.amountIn, amountOut: out };
+      }
       case "source-swap": { const out = receivedFromLogs(receipt.logs, acr ? acr.sourceToken : src!.usdc, req.account); if (out <= 0n) fail("CROSSCHAIN_OUTPUT_UNREADABLE"); return { amountIn: req.amountIn, amountOut: out }; }
       case "burn": { const a = BigInt(step.amountIn ?? fail("CROSSCHAIN_STATE_INVALID")); return { amountIn: a, amountOut: a }; }
       case "across-deposit": {

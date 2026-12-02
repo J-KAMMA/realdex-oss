@@ -4,6 +4,7 @@ import { liveV2Readers } from "./v2-route";
 import { parseMarketList } from "./uniswap-v2-market";
 import { parseV3Venues } from "./v3-route";
 import { parseSolidlyVenues } from "./solidly-route";
+import { parsePsmVenues } from "./psm-route";
 import { NATIVE_TOKEN, liveGasPriceReader, planCrosschain } from "./crosschain";
 import { hintedRoute, kyberRouteHints } from "./route-hints";
 import { parseDodoVenues } from "./dodo-route";
@@ -13,12 +14,15 @@ import v3VenuesExample from "./v3-venues.example.json";
 import solidlyVenuesExample from "./solidly-venues.example.json";
 import { parseWoofiVenues } from "./woofi-route";
 import woofiVenuesExample from "./woofi-venues.example.json";
+import psmVenuesExample from "./psm-venues.example.json";
 
 // Live comparison against keyless aggregator quotes. Run only with BENCH=1 (it calls public hosts).
 // Every number is the quoted amount out before gas, for the same trade, read within a few seconds.
 const MARKETS = parseMarketList(marketListExample), V3 = parseV3Venues(v3VenuesExample), SOLIDLY = parseSolidlyVenues(solidlyVenuesExample);
 // BENCH_NO_WOOFI=1 leaves WOOFi out of both RealDEX paths, for before/after runs.
 const WOOFI = process.env.BENCH_NO_WOOFI === "1" ? [] : parseWoofiVenues(woofiVenuesExample);
+// BENCH_NO_PSM=1 leaves the Sky LitePSM out of the planner and the hints, for before/after runs.
+const PSM = process.env.BENCH_NO_PSM === "1" ? [] : parsePsmVenues(psmVenuesExample);
 const ME = "0x000000000000000000000000000000000000dEaD";
 // BENCH_NO_DODO=1 leaves DODO V2 pools out of both searches, for before/after runs.
 const DODO = process.env.BENCH_NO_DODO === "1" ? [] : parseDodoVenues(dodoVenuesExample);
@@ -43,6 +47,7 @@ const TRADES: Trade[] = [
   { name: "Eth ETH>USDC 1", chainId: 1, tokenIn: N, tokenOut: USDC[1], amountIn: e(1, 18), dIn: 18 },
   { name: "Eth ETH>USDC 50", chainId: 1, tokenIn: N, tokenOut: USDC[1], amountIn: e(50, 18), dIn: 18 },
   { name: "Eth USDC>USDT 10k", chainId: 1, tokenIn: USDC[1], tokenOut: "0xdAC17F958D2ee523a2206206994597C13D831ec7", amountIn: e(10000, 6), dIn: 6 },
+  { name: "Eth USDC>DAI 10k", chainId: 1, tokenIn: USDC[1], tokenOut: "0x6B175474E89094C44Da98b954EedeAC495271d0F", amountIn: e(10000, 6), dIn: 6 },
   { name: "OP ETH>USDC 1", chainId: 10, tokenIn: N, tokenOut: USDC[10], amountIn: e(1, 18), dIn: 18 },
   { name: "Polygon POL>USDC 1k", chainId: 137, tokenIn: N, tokenOut: USDC[137], amountIn: e(1000, 18), dIn: 18 },
   { name: "Avax AVAX>USDC 100", chainId: 43114, tokenIn: N, tokenOut: USDC[43114], amountIn: e(100, 18), dIn: 18 },
@@ -83,14 +88,14 @@ it.skipIf(process.env.BENCH !== "1")("compares RealDEX with keyless aggregators"
     const dOut = await decimalsOf(t.chainId, t.tokenOut).catch(() => 18);
     const take = async (name: string, f: () => Promise<bigint>) => { const t0 = Date.now(); try { row[name] = (await f()).toString(); } catch (err) { row[name] = "ERR " + String((err as Error).message).slice(0, 40); } row[name + "Ms"] = Date.now() - t0; };
     await take("realdexCross", async () => {
-      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, ...(process.env.BENCH_NO_SOLIDLY === "1" ? {} : { solidlyVenues: SOLIDLY }), woofiVenues: WOOFI, ...(DODO.length ? { dodoVenues: DODO } : {}), readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints, hintParallel: process.env.BENCH_HINT === "parallel" });
+      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, ...(process.env.BENCH_NO_SOLIDLY === "1" ? {} : { solidlyVenues: SOLIDLY }), woofiVenues: WOOFI, ...(DODO.length ? { dodoVenues: DODO } : {}), psmVenues: PSM, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints, hintParallel: process.env.BENCH_HINT === "parallel" });
       const best = plan.candidates.map((c) => c.expectedOut).sort((a, b) => (a > b ? -1 : 1))[0];
       if (best === undefined) throw new Error(plan.rejections[0]?.code ?? "none");
       return best;
     });
     await take("realdexSwap", async () => {
       const tin = t.tokenIn === N ? W[t.chainId] : t.tokenIn;
-      const routes = await hintedRoute(hints, MARKETS, V3, tin, t.tokenOut, t.amountIn, liveV2Readers(), t.chainId, [], SOLIDLY, WOOFI, { parallel: process.env.BENCH_HINT === "parallel" }, DODO.length ? { venues: DODO, trader: ME } : undefined);
+      const routes = await hintedRoute(hints, MARKETS, V3, tin, t.tokenOut, t.amountIn, liveV2Readers(), t.chainId, [], SOLIDLY, WOOFI, { parallel: process.env.BENCH_HINT === "parallel" }, DODO.length ? { venues: DODO, trader: ME } : undefined, PSM);
       if (!routes.length) throw new Error("none");
       return routes[0].amountOut;
     });

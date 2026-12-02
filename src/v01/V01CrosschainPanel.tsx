@@ -15,6 +15,8 @@ import woofiVenuesExample from "./woofi-venues.example.json";
 import { parseWoofiVenues } from "./woofi-route";
 import dodoVenuesExample from "./dodo-venues.example.json";
 import { parseDodoVenues } from "./dodo-route";
+import psmVenuesExample from "./psm-venues.example.json";
+import { parsePsmVenues } from "./psm-route";
 
 // The best way to get token B on chain Y from token A on chain X: optional swap to USDC,
 // Circle CCTP (standard or fast), optional swap from USDC, ranked by what the recipient
@@ -30,7 +32,8 @@ const V3 = parseV3Venues(v3VenuesExample);
 const SOLIDLY = parseSolidlyVenues(solidlyVenuesExample);
 const WOOFI = parseWoofiVenues(woofiVenuesExample);
 const DODO = parseDodoVenues(dodoVenuesExample);
-const STEP_NAMES: Record<string, string> = { swap: "交換", "source-swap": "交換（→USDC）", burn: "送り出し", attestation: "Circle の証明", mint: "受け取り", "destination-swap": "交換（USDC→）", "across-deposit": "送り出し（Across）", "across-fill": "Across（中継者）の受け渡し" };
+const PSM = parsePsmVenues(psmVenuesExample);
+const STEP_NAMES: Record<string, string> = { swap: "交換", "psm-swap": "交換（PSM）", "source-swap": "交換（→USDC）", burn: "送り出し", attestation: "Circle の証明", mint: "受け取り", "destination-swap": "交換（USDC→）", "across-deposit": "送り出し（Across）", "across-fill": "Across（中継者）の受け渡し" };
 const networkOf = (chainId: number) => CCTP_V2_CHAINS[chainId]?.network ?? (ACROSS_CHAINS[chainId] ? "mainnet" : undefined);
 
 function tokensOn(chainId: number): Token[] {
@@ -80,7 +83,7 @@ export function V01CrosschainPanel(props: { wallet?: Eip1193 }) {
     const next = await planCrosschain({
       from: { chainId: fromId, token: tIn.address, amount: parseUnits(amount.trim(), tIn.decimals) },
       to: { chainId: toId, token: tOut.address }, recipient: me, account: me,
-      v2Markets: MARKETS, v3Venues: V3, solidlyVenues: SOLIDLY, woofiVenues: WOOFI, dodoVenues: DODO, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), across: {},
+      v2Markets: MARKETS, v3Venues: V3, solidlyVenues: SOLIDLY, woofiVenues: WOOFI, dodoVenues: DODO, psmVenues: PSM, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), across: {},
       slippageBps: Math.round(Number(slippage) * 100), nowSeconds: Math.floor(Date.now() / 1000),
     });
     const shown = practicalCandidates(next); setPlan(shown); setChoice(shown.candidates[0]?.id ?? "");
@@ -108,7 +111,7 @@ export function V01CrosschainPanel(props: { wallet?: Eip1193 }) {
     const final = await runCrosschain({
       plan: activePlan, candidate, state: resume, wallet: wallet(),
       readers: { ...liveV2Readers(), receipt: liveReceiptReader() },
-      v2Markets: MARKETS, v3Venues: V3, solidlyVenues: SOLIDLY, woofiVenues: WOOFI, dodoVenues: DODO, ...(cctp && from && to ? { fees: () => readCctpFees(from, to) } : {}),
+      v2Markets: MARKETS, v3Venues: V3, solidlyVenues: SOLIDLY, woofiVenues: WOOFI, dodoVenues: DODO, psmVenues: PSM, ...(cctp && from && to ? { fees: () => readCctpFees(from, to) } : {}),
       onState: (s) => { save(s); setState(s); },
       onStatus: (code, d) => setStatus(`${NAMES[d.chainId] ?? d.chainId} · ${STEP_NAMES[d.kind] ?? d.kind} · ${{ switch: "チェーンを切り替えてください", approve: "承認（今回の数量だけ）を確認してください", send: "ウォレットで確認してください", wait: "取り込み待ち", attest: "Circle の証明待ち（標準は十数分）", fill: "Across の中継者が届けるのを待っています", done: "完了" }[code]}`),
     });
@@ -120,7 +123,7 @@ export function V01CrosschainPanel(props: { wallet?: Eip1193 }) {
     const r = s.request;
     return planCrosschain({
       from: { chainId: r.fromChainId, token: r.tokenIn, amount: BigInt(r.amountIn) }, to: { chainId: r.toChainId, token: r.tokenOut },
-      recipient: r.recipient, account: r.account, v2Markets: MARKETS, v3Venues: V3, solidlyVenues: SOLIDLY, woofiVenues: WOOFI, dodoVenues: DODO, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(),
+      recipient: r.recipient, account: r.account, v2Markets: MARKETS, v3Venues: V3, solidlyVenues: SOLIDLY, woofiVenues: WOOFI, dodoVenues: DODO, psmVenues: PSM, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(),
       slippageBps: r.slippageBps, nowSeconds: Math.floor(Date.now() / 1000), across: {},
     });
   };
@@ -185,6 +188,6 @@ function explain(reason: unknown): string {
   if (code === "ACROSS_FEE_UNAVAILABLE") return "Across の手数料を読めませんでした。少し待ってやり直してください。";
   if (code === "CROSSCHAIN_RECEIPT_TIMEOUT") return "取り込みを確認できませんでした。再送せず、少し待って「続ける」を押してください。";
   if (code.includes("rejected") || code.includes("denied") || (reason as { code?: number })?.code === 4001) return "ウォレットで拒否されました。「続ける」でやり直せます。";
-  if (/^(CROSSCHAIN_|V2_|V3_|SOLIDLY_|WOOFI_|DODO_|CCTP_|ACROSS_|V01_PRICE_)/.test(code)) return `確認条件を満たさないため止めました（${code}）。送信済みの段は記録されています。`;
+  if (/^(CROSSCHAIN_|V2_|V3_|SOLIDLY_|WOOFI_|DODO_|PSM_|CCTP_|ACROSS_|V01_PRICE_)/.test(code)) return `確認条件を満たさないため止めました（${code}）。送信済みの段は記録されています。`;
   return "処理を完了できませんでした。送信済みの段は記録されています。再送せず、「続ける」で確かめてください。";
 }

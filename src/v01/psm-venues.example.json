@@ -1,0 +1,20 @@
+{
+  "schema": "realdex.psm-venues.v1",
+  "venues": [
+    {
+      "id": "eth-lite-psm",
+      "label": "Sky LitePSM · Ethereum",
+      "kind": "psm",
+      "chainId": 1,
+      "rpcs": ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://eth.rpc.blxrbdn.com", "https://ethereum.reth.rs/rpc"],
+      "psm": "0xf6e72Db5454dd049d0788e411b06CfAF16853042",
+      "gem": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+      "dai": "0x6B175474E89094C44Da98b954EedeAC495271d0F",
+      "pocket": "0x37305B1cD40574E4C5Ce33f8e8306Be057fD7341",
+      "usds": {
+        "token": "0xdC035D45d973E3EC169d2276DDab16f1e407384F",
+        "wrapper": "0xA188EEC8F81263234dA3622A406892F3D630f98c"
+      }
+    }
+  ]
+}
