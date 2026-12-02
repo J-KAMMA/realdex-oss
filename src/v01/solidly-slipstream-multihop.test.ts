@@ -196,6 +196,17 @@ describe("building a planned Slipstream two-hop at run time", () => {
     expect(BigInt(sent.amountOutMinimum)).toBe(built.minOut);
     expect(built.minOut).toBe(10_000_000n * 9950n / 10_000n);
   });
+  it("keeps the planned tickSpacings: the route id names them, and a planned leg that differs from the built one is refused", async () => {
+    const { readers } = sim(pools());
+    const planned = (await bestRoute([], [], WETH, USDC, amountIn, readers, 8453, [X], [venue], true))[0];
+    expect(planned.id).toContain(":cl100-cl2000@");                 // the id is not free of spacings
+    if (planned.planner.kind !== "solidly") throw new Error("kind");
+    const forged = { ...planned, planner: { ...planned.planner, routes: planned.planner.routes.map((l, i) => (i === 1 ? { ...l, tickSpacing: 50 } : l)) } };
+    await expect(step(readers, forged as typeof planned)).rejects.toThrow("CROSSCHAIN_ROUTE_CHANGED");
+    const built = await step(readers, planned);
+    if (built.plan.kind !== "solidly") throw new Error("kind");
+    expect(built.plan.plan.route.legs.map(l => l.tickSpacing)).toEqual([100, 2000]);
+  });
   it("refuses to build when the fresh quote no longer lists the planned path, instead of swapping in another one", async () => {
     const { s, readers } = sim(pools());
     const planned = (await bestRoute([], [], WETH, USDC, amountIn, readers, 8453, [X], [venue], true))[0];

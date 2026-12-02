@@ -569,6 +569,11 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
   }
   if (route.planner.kind === "solidly") {
     const planner = route.planner;
+    // The id already names every leg's tickSpacing (cl200-cl100), but the legs are compared too: the pools built are exactly the pools planned.
+    if (planned && planned.planner.kind === "solidly") {
+      const was = planned.planner.routes, now = planner.routes;
+      if (was.length !== now.length || was.some((l, i) => l.from.toLowerCase() !== now[i].from.toLowerCase() || l.to.toLowerCase() !== now[i].to.toLowerCase() || l.stable !== now[i].stable || l.factory.toLowerCase() !== now[i].factory.toLowerCase() || l.tickSpacing !== now[i].tickSpacing)) throw new Error("CROSSCHAIN_ROUTE_CHANGED");
+    }
     const venue = solidlyVenues.find(v => v.id === planner.venueId && v.chainId === input.chainId);
     if (!venue) throw new Error("CROSSCHAIN_ROUTE_UNKNOWN");
     // Approves exactly amountIn to the router that the route needs (the classic Router or the Slipstream SwapRouter), then re-proves every pool at a fresh agreed block.
