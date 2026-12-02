@@ -2,6 +2,7 @@ import { Interface, getBytes, hexlify } from "ethers";
 import { describe, expect, it } from "vitest";
 import type { V2Readers } from "./v2-route";
 import { bestRoute } from "./v3-route";
+import { buildSwapStep } from "./crosschain";
 import { buildSolidlySwapPlan, encodeSlipstreamPath, parseSolidlyVenues, quoteSolidlyVenues, revalidateSolidlySwapPlan, type SolidlyLeg, type SolidlySwapPlan } from "./solidly-route";
 import venuesExample from "./solidly-venues.example.json";
 
@@ -147,6 +148,36 @@ describe("Slipstream two-hop quotes", () => {
     const list = await quoteSolidlyVenues([venue], WETH, USDC, amountIn, [X], sim(pools(), { pathDelta: 1n }).readers);
     expect(list.some(q => q.hops === 2 && q.legs.every(l => l.tickSpacing !== undefined))).toBe(false);
     expect(await quoteSolidlyVenues([venue], WETH, USDC, amountIn, [X], sim(pools(), { diverge: true }).readers)).toEqual([]);
+  });
+});
+
+describe("building a planned Slipstream two-hop at run time", () => {
+  const step = (readers: V2Readers, route: Awaited<ReturnType<typeof bestRoute>>[number]) =>
+    buildSwapStep({ chainId: 8453, tokenIn: WETH, tokenOut: USDC, amountIn, recipient: RECIPIENT, slippageBps: 50, nowSeconds: NOW, readers, v2Markets: [], v3Venues: [], solidlyVenues: [venue], route });
+  it("rebuilds the planned path through a hinted middle token the market list does not name, with approval, path and minimum all from that one path", async () => {
+    const { readers } = sim(pools());
+    const planned = (await bestRoute([], [], WETH, USDC, amountIn, readers, 8453, [X], [venue], true))[0];
+    expect(planned.id).toBe("solidly:base-aerodrome:cl100-cl2000@cdcdcd");
+    const built = await step(readers, planned);                     // the build is given no hint of its own
+    if (built.plan.kind !== "solidly") throw new Error("kind");
+    const legs = built.plan.plan.route.legs;
+    expect(legs.map(l => l.tickSpacing)).toEqual([100, 2000]);
+    expect(built.calls).toHaveLength(1);
+    expect(built.calls[0].to).toBe(slip.swapRouter.toLowerCase());
+    expect(built.approval!.spender).toBe(slip.swapRouter.toLowerCase());
+    expect(built.approval!.amount).toBe(amountIn);
+    const sent = CLR.parseTransaction({ data: built.calls[0].data })!.args[0];
+    expect(sent.path).toBe(encodeSlipstreamPath(twoHop()));
+    expect(BigInt(sent.amountOutMinimum)).toBe(built.minOut);
+    expect(built.minOut).toBe(10_000_000n * 9950n / 10_000n);
+  });
+  it("refuses to build when the fresh quote no longer lists the planned path, instead of swapping in another one", async () => {
+    const { s, readers } = sim(pools());
+    const planned = (await bestRoute([], [], WETH, USDC, amountIn, readers, 8453, [X], [venue], true))[0];
+    s.cl[3].liquidity = 0n;                                         // X -> USDC at spacing 2000 stops quoting; spacing 50 still does
+    const fresh = await bestRoute([], [], WETH, USDC, amountIn, readers, 8453, [X], [venue], true);
+    expect(fresh[0].id).not.toBe(planned.id);                       // a build that took the best fresh route would send a different path
+    await expect(step(readers, planned)).rejects.toThrow("CROSSCHAIN_ROUTE_CHANGED");
   });
 });
 

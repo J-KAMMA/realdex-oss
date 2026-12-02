@@ -79,7 +79,7 @@ const bad = (): never => { throw new Error("CROSSCHAIN_INPUT_INVALID"); };
 export type CrosschainReasonCode =
   | "CROSSCHAIN_SAME_TOKEN" | "CROSSCHAIN_NATIVE_UNSUPPORTED" | "CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED" | "CROSSCHAIN_BRIDGE_UNSUPPORTED" | "CROSSCHAIN_NETWORK_MIX"
   | "CROSSCHAIN_IDENTITY_FAILED" | "CROSSCHAIN_FEE_UNAVAILABLE" | "CROSSCHAIN_SPEED_UNAVAILABLE" | "CROSSCHAIN_AMOUNT_TOO_SMALL"
-  | "CROSSCHAIN_NO_SOURCE_ROUTE" | "CROSSCHAIN_NO_DESTINATION_ROUTE" | "CROSSCHAIN_NO_ROUTE"
+  | "CROSSCHAIN_NO_SOURCE_ROUTE" | "CROSSCHAIN_NO_DESTINATION_ROUTE" | "CROSSCHAIN_NO_ROUTE" | "CROSSCHAIN_ROUTE_CHANGED"
   | "ACROSS_FEE_UNAVAILABLE" | "ACROSS_AMOUNT_OUT_OF_RANGE" | "ACROSS_AMOUNT_TOO_LOW";
 export type CrosschainRejection = { code: CrosschainReasonCode; speed?: CctpSpeed; /** Set on rejections that belong to the Across bridge (and the token it would carry). */ provider?: "across"; asset?: AcrossAsset; detail?: string };
 
@@ -530,6 +530,12 @@ export type SwapStepPlan = { kind: "v2"; plan: V2RoutePlan } | { kind: "v3"; pla
 
 export type SwapStepInput = { chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; /** Receives the swap output. */ recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; /** Solidly-style venues, searched with the others; omitted, none. */ solidlyVenues?: readonly SolidlyVenueSpec[]; /** WOOFi venues, searched with the others; omitted, none. */ woofiVenues?: readonly WoofiVenueSpec[]; /** DODO V2 venues; searched only when `sender` is given and is the recipient (the proxy pays its sender). */ dodoVenues?: readonly DodoVenueSpec[]; /** The account that signs this swap. */ sender?: string; /** A route from planning to build and re-prove; omitted, the best route is quoted afresh. */ route?: UnifiedRoute };
 
+/** The tokens a planned route passes through besides its two ends. */
+function plannedMiddles(route: UnifiedRoute, tokenIn: string, tokenOut: string): string[] {
+  const paths = route.kind === "v3split" ? route.planner.legs.map(l => l.path) : route.kind === "v2" ? [route.quote.path] : [route.planner.path];
+  return [...new Set(paths.flat().map(norm))].filter(t => t !== tokenIn && t !== tokenOut);
+}
+
 /** Re-quotes on `amountIn`, builds the plan with the existing builders, revalidates it and returns the call(s). */
 export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<SwapStepPlan>> {
   const slippageBps = input.slippageBps ?? CROSSCHAIN_DEFAULT_SLIPPAGE_BPS;
@@ -543,10 +549,15 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
   // A planned DODO route is re-quoted in its own pools (each still checked against the factory registry), so it can be found again however many pools the pair has.
   const plannedPools = input.route?.kind === "dodo" ? input.route.planner.legs.map(l => l.pool) : undefined;
   const dodo = dodoVenues.length && sender !== null && sender === recipient ? { venues: dodoVenues, trader: sender, ...(plannedPools ? { pools: plannedPools } : {}) } : undefined;
-  const routes = await bestRoute(input.v2Markets, input.v3Venues, tokenIn, tokenOut, input.amountIn, input.readers, input.chainId, [], solidlyVenues, false, woofiVenues, dodo);
-  // A hinted route is honoured only if the fresh quote still lists it; otherwise the best fresh route is used.
-  const route = (input.route && routes.find(r => r.id === input.route!.id)) || routes[0];
-  if (!route) throw new Error("CROSSCHAIN_NO_ROUTE");
+  // The fresh quote searches the middle tokens the planned route went through (a route hint may have named
+  // one that the market list does not), so the planned path can be rebuilt. A route the user was shown is
+  // built as shown or not at all: if the fresh quote no longer lists it (a pool lost liquidity, a spacing
+  // stopped quoting), the build is refused and the caller plans again, never swapped for another path.
+  const planned = input.route;
+  const routes = await bestRoute(input.v2Markets, input.v3Venues, tokenIn, tokenOut, input.amountIn, input.readers, input.chainId, planned ? plannedMiddles(planned, tokenIn, tokenOut) : [], solidlyVenues, false, woofiVenues, dodo);
+  if (!routes.length) throw new Error("CROSSCHAIN_NO_ROUTE");
+  const route = planned ? routes.find(r => r.id === planned.id) : routes[0];
+  if (!route) throw new Error("CROSSCHAIN_ROUTE_CHANGED");
   const { amountIn, readers, nowSeconds } = input;
   if (route.planner.kind === "v2") {
     const ids = route.planner.marketIds;
