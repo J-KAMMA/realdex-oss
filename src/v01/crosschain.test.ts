@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CCTP_V2_CHAINS, type CctpFees } from "./cctp-v2";
 import {
-  CROSSCHAIN_GAS_UNITS, CROSSCHAIN_STATE_SCHEMA, advanceCrosschainState, buildBurnStep, buildDestinationSwapStep, buildSourceSwapStep, compareCandidates, rankCandidates, practicalCandidates, type CrosschainPlan,
+  CROSSCHAIN_GAS_UNITS, CROSSCHAIN_STATE_SCHEMA, NATIVE_TOKEN, advanceCrosschainState, buildBurnStep, buildDestinationSwapStep, buildSourceSwapStep, compareCandidates, rankCandidates, practicalCandidates, type CrosschainPlan,
   mintRecipientFor, newCrosschainState, nextCrosschainStep, parseCrosschainState, planCrosschain, usdcMintedFromLogs, type CrosschainCandidate, type PlanCrosschainInput,
 } from "./crosschain";
 import type { V2MarketSpec } from "./uniswap-v2-market";
@@ -397,5 +397,56 @@ describe("resumable state", () => {
     expect(mutate(s => { s.steps[0].txHash = "0x1"; })).toThrow("CROSSCHAIN_STATE_INVALID");
     expect(mutate(s => { s.schema = "other"; })).toThrow("CROSSCHAIN_STATE_INVALID");
     expect(() => parseCrosschainState("not json")).toThrow("CROSSCHAIN_STATE_INVALID");
+  });
+});
+
+describe("planCrosschain native coin in", () => {
+  const native = (over: Partial<PlanCrosschainInput> = {}) => base({ from: { chainId: 8453, token: NATIVE_TOKEN, amount: E18 }, ...over });
+
+  it("plans like the wrapped token, with a leading wrap step and one more signature", async () => {
+    const to = { chainId: 42161, token: USDC_ARB };
+    const [wrapped, nat] = await Promise.all([planCrosschain(base({ to })), planCrosschain(native({ to }))]);
+    expect(wrapped.request.nativeIn).toBeUndefined();
+    expect(nat.request.nativeIn).toBe(true);
+    expect(nat.request.tokenIn).toBe(WETH_BASE);
+    expect(nat.candidates.map(c => c.id)).toEqual(wrapped.candidates.map(c => c.id));
+    expect(nat.candidates.length).toBeGreaterThan(0);
+    nat.candidates.forEach((c, i) => {
+      const w = wrapped.candidates[i];
+      expect(c.expectedOut).toBe(w.expectedOut);
+      expect(c.minOut).toBe(w.minOut);
+      expect(c.steps[0]).toEqual({ kind: "wrap", chainId: 8453, approvals: 0, signatures: 1 });
+      expect(c.steps.slice(1)).toEqual(w.steps);
+      expect(c.signatures.total).toBe(w.signatures.total + 1);
+      expect(c.signatures.byChain[8453]).toBe(w.signatures.byChain[8453] + 1);
+      expect(c.fees.gas.units[8453]).toBe(w.fees.gas.units[8453] + CROSSCHAIN_GAS_UNITS.wrap);
+    });
+  });
+
+  it("also wraps a same-chain swap, and records the state field only for native", async () => {
+    const to = { chainId: 8453, token: USDC_BASE };
+    const nat = await planCrosschain(native({ to }));
+    const c = nat.candidates[0];
+    expect(c.steps.map(s => s.kind)).toEqual(["wrap", "swap"]);
+    expect(newCrosschainState(nat, c, NOW).request.nativeIn).toBe(true);
+    const plain = await planCrosschain(base({ from: { chainId: 8453, token: WETH_BASE, amount: E18 }, to }));
+    const st = newCrosschainState(plain, plain.candidates[0], NOW);
+    expect("nativeIn" in st.request).toBe(false);
+    expect(parseCrosschainState(JSON.stringify(st))).toEqual(st);
+    const ns = newCrosschainState(nat, c, NOW);
+    expect(parseCrosschainState(JSON.stringify(ns))).toEqual(ns);
+    expect(() => parseCrosschainState(JSON.stringify({ ...ns, request: { ...ns.request, nativeIn: false } }))).toThrow("CROSSCHAIN_STATE_INVALID");
+  });
+
+  it("refuses a chain with no wrapped native token", async () => {
+    const plan = await planCrosschain(base({ from: { chainId: 999, token: NATIVE_TOKEN, amount: E18 }, to: { chainId: 42161, token: USDC_ARB } }));
+    expect(plan.candidates).toEqual([]);
+    expect(plan.rejections.map(r => r.code)).toEqual(["CROSSCHAIN_NATIVE_UNSUPPORTED"]);
+  });
+
+  it("refuses native to the wrapped token on the same chain", async () => {
+    const plan = await planCrosschain(native({ to: { chainId: 8453, token: WETH_BASE } }));
+    expect(plan.candidates).toEqual([]);
+    expect(plan.rejections.map(r => r.code)).toEqual(["CROSSCHAIN_SAME_TOKEN"]);
   });
 });

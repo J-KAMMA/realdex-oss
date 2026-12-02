@@ -4,7 +4,7 @@ import { AbiCoder, Interface, SigningKey, Wallet, hexlify, id, keccak256, random
 import { ACROSS_CHAINS, acrossRelayDataFromRecord, type AcrossQuote, type AcrossQuoteRequest } from "./across";
 import { CCTP_V2_CHAINS, encodeCctpV2Message, parseCctpV2Message, type CctpFees } from "./cctp-v2";
 import { runCrosschain, type CrosschainWallet, type RunnerReaders } from "./crosschain-runner";
-import { advanceCrosschainState, parseCrosschainState, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, newCrosschainState, nextCrosschainStep, planCrosschain, usdcMintedFromLogs, type StepCall } from "./crosschain";
+import { NATIVE_TOKEN, advanceCrosschainState, parseCrosschainState, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, newCrosschainState, nextCrosschainStep, planCrosschain, usdcMintedFromLogs, type StepCall } from "./crosschain";
 import marketExample from "./market-list.example.json";
 import { parseMarketList } from "./uniswap-v2-market";
 import type { V2Readers } from "./v2-route";
@@ -318,6 +318,67 @@ describe("swap + CCTP bridge + swap, Base WETH to Arbitrum WETH, on mainnet fork
     expect(error?.refund).toMatchObject({ chainId: 8453, asset: "WETH", amount: amountIn.toString() });
     expect(sent).toEqual([WETH_BASE, ACROSS_BASE.spokePool.toLowerCase()]); // approve and deposit once each
     expect(BigInt(await arb.call("eth_getBalance", [recipient, "latest"]))).toBe(0n);
+  }, 300_000);
+
+  // ---- Native coin in: the first step wraps ETH into WETH, then the usual route follows ----
+
+  const ethOf = async (n: Node, who: string) => BigInt(await n.call("eth_getBalance", [who, "latest"]));
+  const wethOf = (n: Node, token: string, who: string) => n.view(token, ERC20.encodeFunctionData("balanceOf", [who]));
+
+  it("native ETH in: same-chain ETH -> USDC on the Base fork wraps, swaps, and only ETH leaves the account", async () => {
+    const recipient = Wallet.createRandom().address;
+    const amountIn = 10n ** 17n;
+    const plan = await planCrosschain({ from: { chainId: 8453, token: NATIVE_TOKEN, amount: amountIn }, to: { chainId: 8453, token: BASE.usdc }, recipient, account, v2Markets, v3Venues, readers, nowSeconds: await chainTime(base) });
+    expect(plan.rejections).toEqual([]);
+    const chosen = plan.candidates[0];
+    expect(chosen.steps.map(s => s.kind)).toEqual(["wrap", "swap"]);
+    const [ethBefore, wethBefore] = [await ethOf(base, account), await wethOf(base, WETH_BASE, account)];
+    const final = await runCrosschain({
+      plan, candidate: chosen, wallet: acrossWallet(), readers: runnerReaders, v2Markets, v3Venues,
+      nowSeconds: () => chainTime(base),
+      onState: () => {}, sleep: ms => new Promise(r => setTimeout(r, Math.min(ms, 200))), receiptPollMs: 200, receiptTimeoutMs: 60_000,
+    });
+    expect(final.steps.every(s => s.status === "confirmed")).toBe(true);
+    const spent = ethBefore - await ethOf(base, account);
+    expect(spent >= amountIn && spent < amountIn + 10n ** 16n).toBe(true); // the amount plus gas, nothing more
+    expect(await wethOf(base, WETH_BASE, account)).toBe(wethBefore);      // every wrapped wei went into the swap
+    const got = await wethOf(base, BASE.usdc, recipient);
+    expect(got).toBe(BigInt(final.steps[1].amountOut!));
+    expect(got).toBe(chosen.expectedOut);
+  }, 300_000);
+
+  it("native ETH in: CCTP route ETH on Base -> WETH on Arbitrum wraps first and delivers to the recipient", async () => {
+    const recipient = Wallet.createRandom().address;
+    const amountIn = 10n ** 17n;
+    const fees: CctpFees = { sourceDomain: BASE.domain, destinationDomain: ARB.domain, readAt: Math.floor(Date.now() / 1000), milliBps: { fast: 1300n, standard: 0n } };
+    const plan = await planCrosschain({ from: { chainId: 8453, token: NATIVE_TOKEN, amount: amountIn }, to: { chainId: 42161, token: WETH_ARB }, recipient, account, v2Markets, v3Venues, readers, fees, nowSeconds: await chainTime(base) });
+    const chosen = plan.candidates.find(c => c.speed === "standard")!;
+    expect(chosen.steps.map(s => s.kind)).toEqual(["wrap", "source-swap", "burn", "attestation", "mint", "destination-swap"]);
+    const iris = (async (url: string) => {
+      const hash = new URL(url).searchParams.get("transactionHash")!;
+      const receipt = await base.call("eth_getTransactionReceipt", [hash]);
+      const sent = (receipt.logs as Log[]).filter(l => l.topics[0] === MESSAGE_SENT && l.address.toLowerCase() === BASE.messageTransmitter.toLowerCase());
+      const [message] = AbiCoder.defaultAbiCoder().decode(["bytes"], sent[0].data) as unknown as [string];
+      const parsed = parseCctpV2Message(message);
+      const filled = encodeCctpV2Message({ ...parsed, nonce: hexlify(randomBytes(32)), finalityThresholdExecuted: 2000, body: { ...parsed.body, feeExecuted: 0n } });
+      const attestation = new SigningKey(attester.privateKey).sign(keccak256(filled)).serialized;
+      return new Response(JSON.stringify({ messages: [{ status: "complete", message: filled, attestation, eventNonce: "0x01", cctpVersion: 2 }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const wallet = acrossWallet();
+    const [ethBefore, wethBefore] = [await ethOf(base, account), await wethOf(base, WETH_BASE, account)];
+    const final = await runCrosschain({
+      plan, candidate: chosen, wallet, readers: runnerReaders, v2Markets, v3Venues, fees,
+      nowSeconds: async () => chainTime(await wallet.chainId() === 8453 ? base : arb),
+      onState: () => {}, sleep: ms => new Promise(r => setTimeout(r, Math.min(ms, 200))), receiptPollMs: 200, receiptTimeoutMs: 60_000,
+      attestation: { fetchImpl: iris, pollMs: 100, timeoutMs: 30_000 },
+    });
+    expect(final.steps.every(s => s.status === "confirmed")).toBe(true);
+    const spent = ethBefore - await ethOf(base, account);
+    expect(spent >= amountIn && spent < amountIn + 10n ** 16n).toBe(true);
+    expect(await wethOf(base, WETH_BASE, account)).toBe(wethBefore);
+    const got = await wethOf(arb, WETH_ARB, recipient);
+    expect(got).toBe(BigInt(final.steps[5].amountOut!));
+    expect(got >= chosen.minOut).toBe(true);
   }, 300_000);
 
 });

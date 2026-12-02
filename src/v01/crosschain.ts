@@ -37,6 +37,8 @@ export const CROSSCHAIN_GAS_UNITS = Object.freeze({
   cctpMint: 200_000n,
   /** Across SpokePool.deposit: a token transfer in, a counter and one event. */
   acrossDeposit: 200_000n,
+  /** WETH9 deposit(): a balance write and one event. */
+  wrap: 45_000n,
 });
 /** Estimated wall-clock time, not a guarantee: fast attestations usually land within a minute, standard ones wait for finality (15 to 20 minutes). */
 export const CROSSCHAIN_TIME_ESTIMATE_SECONDS = Object.freeze({ fast: 60, standard: 1200, perSwap: 15 });
@@ -58,6 +60,9 @@ export const CROSSCHAIN_WRAPPED_NATIVE: Readonly<Record<number, string>> = Objec
   84532: "0x4200000000000000000000000000000000000006",
 });
 
+/** The conventional placeholder for a chain's native coin (ETH, AVAX, POL) in a token field. */
+export const NATIVE_TOKEN = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
 const ERC20 = new Interface(["function approve(address spender, uint256 amount) returns (bool)"]);
 const TRANSFER_TOPIC = id("Transfer(address,address,uint256)");
 const ZERO_TOPIC = "0x" + "0".repeat(64);
@@ -69,13 +74,13 @@ const bad = (): never => { throw new Error("CROSSCHAIN_INPUT_INVALID"); };
 // ---- Types ----
 
 export type CrosschainReasonCode =
-  | "CROSSCHAIN_SAME_TOKEN" | "CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED" | "CROSSCHAIN_BRIDGE_UNSUPPORTED" | "CROSSCHAIN_NETWORK_MIX"
+  | "CROSSCHAIN_SAME_TOKEN" | "CROSSCHAIN_NATIVE_UNSUPPORTED" | "CROSSCHAIN_SWAP_CHAIN_UNSUPPORTED" | "CROSSCHAIN_BRIDGE_UNSUPPORTED" | "CROSSCHAIN_NETWORK_MIX"
   | "CROSSCHAIN_IDENTITY_FAILED" | "CROSSCHAIN_FEE_UNAVAILABLE" | "CROSSCHAIN_SPEED_UNAVAILABLE" | "CROSSCHAIN_AMOUNT_TOO_SMALL"
   | "CROSSCHAIN_NO_SOURCE_ROUTE" | "CROSSCHAIN_NO_DESTINATION_ROUTE" | "CROSSCHAIN_NO_ROUTE"
   | "ACROSS_FEE_UNAVAILABLE" | "ACROSS_AMOUNT_OUT_OF_RANGE" | "ACROSS_AMOUNT_TOO_LOW";
 export type CrosschainRejection = { code: CrosschainReasonCode; speed?: CctpSpeed; /** Set on rejections that belong to the Across bridge (and the token it would carry). */ provider?: "across"; asset?: AcrossAsset; detail?: string };
 
-export type CrosschainStepKind = "swap" | "source-swap" | "burn" | "attestation" | "mint" | "destination-swap" | "across-deposit" | "across-fill";
+export type CrosschainStepKind = "wrap" | "swap" | "source-swap" | "burn" | "attestation" | "mint" | "destination-swap" | "across-deposit" | "across-fill";
 export type CrosschainStepSummary = { kind: CrosschainStepKind; chainId: number; /** ERC-20 approvals this step may need (counted even if an allowance already exists). */ approvals: number; /** Transactions the user signs for this step, approvals included. */ signatures: number };
 
 export type StagePair = { expectedOut: bigint; minOut: bigint };
@@ -122,7 +127,8 @@ export type CrosschainCandidate = {
   gasNotPriced: boolean;
 };
 
-export type CrosschainRequest = { fromChainId: number; toChainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; account: string; recipient: string; slippageBps: number };
+/** When `nativeIn` is true the user pays in the chain's native coin: `tokenIn` is then its wrapped token and the first step wraps `amountIn`. */
+export type CrosschainRequest = { fromChainId: number; toChainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; account: string; recipient: string; slippageBps: number; nativeIn?: boolean };
 export type CrosschainPlan = { request: CrosschainRequest; candidates: CrosschainCandidate[]; rejections: CrosschainRejection[] };
 
 /** Reads the chain's gas price in wei from every host; the caller decides how to treat disagreement. */
@@ -199,13 +205,19 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   const approvalStepSignatures = input.atomicBatch ? 1 : 2;
   checkSlippage(slippageBps);
   if (typeof from.amount !== "bigint" || from.amount <= 0n || !Number.isSafeInteger(from.chainId) || !Number.isSafeInteger(to.chainId) || !Number.isSafeInteger(input.nowSeconds) || input.nowSeconds <= 0) bad();
-  const tokenIn = norm(from.token), tokenOut = norm(to.token), recipient = norm(input.recipient), account = norm(input.account ?? input.recipient);
+  const nativeIn = typeof from.token === "string" && from.token.toLowerCase() === NATIVE_TOKEN;
+  const wrapped = (chainId: number): string | null => { const w = input.wrappedNative?.[chainId] ?? CROSSCHAIN_WRAPPED_NATIVE[chainId]; return w ? norm(w) : null; };
+  const wrappedIn = nativeIn ? wrapped(from.chainId) : null;
+  const tokenIn = norm(nativeIn ? wrappedIn ?? NATIVE_TOKEN : from.token), tokenOut = norm(to.token), recipient = norm(input.recipient), account = norm(input.account ?? input.recipient);
   if (recipient === ZERO || account === ZERO) bad();
-  const request: CrosschainRequest = { fromChainId: from.chainId, toChainId: to.chainId, tokenIn, tokenOut, amountIn: from.amount, account, recipient, slippageBps };
+  const request: CrosschainRequest = { fromChainId: from.chainId, toChainId: to.chainId, tokenIn, tokenOut, amountIn: from.amount, account, recipient, slippageBps, ...(nativeIn ? { nativeIn: true } : {}) };
   const rejections: CrosschainRejection[] = [];
   const done = (candidates: CrosschainCandidate[]): CrosschainPlan => ({ request, candidates: rank(candidates), rejections });
   const reject = (code: CrosschainReasonCode, extra: Partial<CrosschainRejection> = {}) => { rejections.push({ code, ...extra }); return done([]); };
-  const wrapped = (chainId: number): string | null => { const w = input.wrappedNative?.[chainId] ?? CROSSCHAIN_WRAPPED_NATIVE[chainId]; return w ? norm(w) : null; };
+  if (nativeIn && !wrappedIn) return reject("CROSSCHAIN_NATIVE_UNSUPPORTED");
+  // Native in: every candidate starts with one wrap signature and carries its gas.
+  const wrapUnits = nativeIn ? CROSSCHAIN_GAS_UNITS.wrap : 0n;
+  const withWrap = (draft: CandidateDraft): CrosschainCandidate => candidate(nativeIn ? { ...draft, steps: [{ kind: "wrap", chainId: from.chainId, approvals: 0, signatures: 1 }, ...draft.steps] } : draft);
 
   // One quote per (chain, pair, amount) for the whole plan: CCTP and Across ask for the same source
   // swap, and a second read of it can come back empty when a public host starts refusing reads.
@@ -243,11 +255,11 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     const gasPrice = await gasWeiOf(from.chainId, rpcsFor(from.chainId));
     const out: CrosschainCandidate[] = [];
     for (const route of routes) {
-      const units = CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(route);
+      const units = wrapUnits + CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(route);
       const wei = gasPrice === null ? null : units * gasPrice;
       const inTokenOut = wei === null ? null : await nativeToToken(from.chainId, tokenOut, wei);
       const expectedOut = route.amountOut, minOut = applySlippage(expectedOut, slippageBps);
-      out.push(candidate({
+      out.push(withWrap({
         id: `swap:${route.id}`, kind: "swap", speed: null, sourceRoute: route, destinationRoute: null,
         steps: [{ kind: "swap", chainId: from.chainId, approvals: 1, signatures: approvalStepSignatures }],
         estimatedSeconds: CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap,
@@ -320,7 +332,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     // The destination minimum is computed from the MINIMUM minted amount, so every stage's slippage compounds.
     const minOut = destMin ? applySlippage(destMin.amountOut, slippageBps) : minMinted;
 
-    const srcUnits = (sourceRoute ? CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(sourceRoute) : 0n) + CROSSCHAIN_GAS_UNITS.approve + CROSSCHAIN_GAS_UNITS.cctpBurn;
+    const srcUnits = wrapUnits + (sourceRoute ? CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(sourceRoute) : 0n) + CROSSCHAIN_GAS_UNITS.approve + CROSSCHAIN_GAS_UNITS.cctpBurn;
     const dstUnits = CROSSCHAIN_GAS_UNITS.cctpMint + (destinationRoute ? CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(destinationRoute) : 0n);
     const srcWei = srcGasPrice === null ? null : srcUnits * srcGasPrice, dstWei = dstGasPrice === null ? null : dstUnits * dstGasPrice;
     let inTokenOut: bigint | null = null;
@@ -333,7 +345,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     if (sourceRoute) steps.push({ kind: "source-swap", chainId: src.chainId, approvals: 1, signatures: approvalStepSignatures });
     steps.push({ kind: "burn", chainId: src.chainId, approvals: 1, signatures: approvalStepSignatures }, { kind: "attestation", chainId: src.chainId, approvals: 0, signatures: 0 }, { kind: "mint", chainId: dst.chainId, approvals: 0, signatures: 1 });
     if (destinationRoute) steps.push({ kind: "destination-swap", chainId: dst.chainId, approvals: 1, signatures: approvalStepSignatures });
-    out.push(candidate({
+    out.push(withWrap({
       id: `xc:${speed}:${sourceRoute?.id ?? "usdc"}>${destinationRoute?.id ?? "usdc"}`, kind: "bridge", speed, sourceRoute, destinationRoute, steps,
       estimatedSeconds: CROSSCHAIN_TIME_ESTIMATE_SECONDS[speed] + CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap * ((sourceRoute ? 1 : 0) + (destinationRoute ? 1 : 0)),
       stages: {
@@ -399,7 +411,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
       const expectedOut = destinationRoute ? destinationRoute.amountOut : outputExpected;
       const minOut = destMin ? applySlippage(destMin.amountOut, slippageBps) : minOutput;
 
-      const srcUnits = (sourceRoute ? CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(sourceRoute) : 0n) + CROSSCHAIN_GAS_UNITS.approve + CROSSCHAIN_GAS_UNITS.acrossDeposit;
+      const srcUnits = wrapUnits + (sourceRoute ? CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(sourceRoute) : 0n) + CROSSCHAIN_GAS_UNITS.approve + CROSSCHAIN_GAS_UNITS.acrossDeposit;
       const dstUnits = destinationRoute ? CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(destinationRoute) : 0n;
       const srcWei = srcGasPrice === null ? null : srcUnits * srcGasPrice, dstWei = dstUnits === 0n ? 0n : dstGasPrice === null ? null : dstUnits * dstGasPrice;
       let inTokenOut: bigint | null = null;
@@ -412,7 +424,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
       if (sourceRoute) steps.push({ kind: "source-swap", chainId: a.chainId, approvals: 1, signatures: approvalStepSignatures });
       steps.push({ kind: "across-deposit", chainId: a.chainId, approvals: 1, signatures: approvalStepSignatures }, { kind: "across-fill", chainId: b.chainId, approvals: 0, signatures: 0 });
       if (destinationRoute) steps.push({ kind: "destination-swap", chainId: b.chainId, approvals: 1, signatures: approvalStepSignatures });
-      out.push(candidate({
+      out.push(withWrap({
         id: `ac:${asset.toLowerCase()}:${sourceRoute?.id ?? "direct"}>${destinationRoute?.id ?? "direct"}`, kind: "across", speed: null, sourceRoute, destinationRoute, steps,
         estimatedSeconds: Math.max(5, quote.estimatedFillTimeSec) + CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap * ((sourceRoute ? 1 : 0) + (destinationRoute ? 1 : 0)),
         stages: {
@@ -608,7 +620,8 @@ export type StepStatus = "pending" | "submitted" | "confirmed";
 export type CrosschainStateStep = { kind: CrosschainStepKind; chainId: number; status: StepStatus; approvalTxHash: string | null; txHash: string | null; amountIn: string | null; amountOut: string | null };
 export type CrosschainState = {
   schema: typeof CROSSCHAIN_STATE_SCHEMA;
-  request: { fromChainId: number; toChainId: number; tokenIn: string; tokenOut: string; amountIn: string; account: string; recipient: string; slippageBps: number };
+  /** `nativeIn` is present (true) only when the user started from the native coin; states saved without it read as not native. */
+  request: { fromChainId: number; toChainId: number; tokenIn: string; tokenOut: string; amountIn: string; account: string; recipient: string; slippageBps: number; nativeIn?: true };
   speed: CctpSpeed | null;
   candidateId: string;
   createdAt: number;
@@ -622,7 +635,7 @@ export function newCrosschainState(plan: Pick<CrosschainPlan, "request">, chosen
   const r = plan.request;
   return {
     schema: CROSSCHAIN_STATE_SCHEMA,
-    request: { fromChainId: r.fromChainId, toChainId: r.toChainId, tokenIn: r.tokenIn, tokenOut: r.tokenOut, amountIn: r.amountIn.toString(), account: r.account, recipient: r.recipient, slippageBps: r.slippageBps },
+    request: { fromChainId: r.fromChainId, toChainId: r.toChainId, tokenIn: r.tokenIn, tokenOut: r.tokenOut, amountIn: r.amountIn.toString(), account: r.account, recipient: r.recipient, slippageBps: r.slippageBps, ...(r.nativeIn ? { nativeIn: true as const } : {}) },
     speed: chosen.speed, candidateId: chosen.id, createdAt,
     steps: chosen.steps.map(s => ({ kind: s.kind, chainId: s.chainId, status: "pending", approvalTxHash: null, txHash: null, amountIn: null, amountOut: null })),
     attestation: null, across: null,
@@ -687,14 +700,16 @@ export function parseCrosschainState(input: unknown): CrosschainState {
   // `across` was added later: a state saved without it is still valid and reads as null.
   const legacy = !!value && typeof value === "object" && !Array.isArray(value) && !("across" in (value as object));
   const s = obj(value, legacy ? ["schema", "request", "speed", "candidateId", "createdAt", "steps", "attestation"] : ["schema", "request", "speed", "candidateId", "createdAt", "steps", "attestation", "across"]);
-  const r = obj(s.request, ["fromChainId", "toChainId", "tokenIn", "tokenOut", "amountIn", "account", "recipient", "slippageBps"]);
+  const hasNative = !!s.request && typeof s.request === "object" && !Array.isArray(s.request) && "nativeIn" in (s.request as object);
+  const r = obj(s.request, hasNative ? ["fromChainId", "toChainId", "tokenIn", "tokenOut", "amountIn", "account", "recipient", "slippageBps", "nativeIn"] : ["fromChainId", "toChainId", "tokenIn", "tokenOut", "amountIn", "account", "recipient", "slippageBps"]);
+  if (hasNative && r.nativeIn !== true) return fail();
   const addr = (v: unknown) => (typeof v === "string" && /^0x[0-9a-f]{40}$/.test(v) ? v : fail());
   const int = (v: unknown) => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : fail());
   const dec = (v: unknown) => (typeof v === "string" && DEC.test(v) ? v : fail());
   const decOrNull = (v: unknown) => (v === null ? null : dec(v));
   const hashOrNull = (v: unknown) => (v === null ? null : typeof v === "string" && /^0x[0-9a-f]{64}$/.test(v) ? v : fail());
   if (s.schema !== CROSSCHAIN_STATE_SCHEMA || (s.speed !== null && s.speed !== "fast" && s.speed !== "standard") || typeof s.candidateId !== "string" || !Array.isArray(s.steps) || s.steps.length < 1 || s.steps.length > 6) return fail();
-  const kinds: readonly string[] = ["swap", "source-swap", "burn", "attestation", "mint", "destination-swap", "across-deposit", "across-fill"];
+  const kinds: readonly string[] = ["wrap", "swap", "source-swap", "burn", "attestation", "mint", "destination-swap", "across-deposit", "across-fill"];
   let seenOpen = false;
   const steps = s.steps.map((raw): CrosschainStateStep => {
     const o = obj(raw, ["kind", "chainId", "status", "approvalTxHash", "txHash", "amountIn", "amountOut"]);
@@ -719,7 +734,7 @@ export function parseCrosschainState(input: unknown): CrosschainState {
   if (across === null && steps.some(st => (st.kind === "across-deposit" || st.kind === "across-fill") && st.status === "confirmed")) return fail();
   return {
     schema: CROSSCHAIN_STATE_SCHEMA,
-    request: { fromChainId: int(r.fromChainId), toChainId: int(r.toChainId), tokenIn: addr(r.tokenIn), tokenOut: addr(r.tokenOut), amountIn: dec(r.amountIn), account: addr(r.account), recipient: addr(r.recipient), slippageBps: int(r.slippageBps) },
+    request: { fromChainId: int(r.fromChainId), toChainId: int(r.toChainId), tokenIn: addr(r.tokenIn), tokenOut: addr(r.tokenOut), amountIn: dec(r.amountIn), account: addr(r.account), recipient: addr(r.recipient), slippageBps: int(r.slippageBps), ...(hasNative ? { nativeIn: true as const } : {}) },
     speed: s.speed as CctpSpeed | null, candidateId: s.candidateId, createdAt: int(s.createdAt), steps, attestation, across,
   };
 }

@@ -6,7 +6,7 @@ import {
 } from "./across";
 import { CCTP_V2_CHAINS, verifyCctpMessage, waitForCctpAttestation, type CctpBurnPlan, type CctpFees, type CctpV2Chain } from "./cctp-v2";
 import {
-  acrossRecipientFor, advanceCrosschainState, buildAcrossDepositStep, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, buildSwapStep, mintRecipientFor, newCrosschainState, usdcMintedFromLogs,
+  CROSSCHAIN_WRAPPED_NATIVE, acrossRecipientFor, advanceCrosschainState, buildAcrossDepositStep, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, buildSwapStep, mintRecipientFor, newCrosschainState, usdcMintedFromLogs,
   type BuiltStep, type CrosschainCandidate, type CrosschainPlan, type CrosschainState, type StepCall,
 } from "./crosschain";
 import type { V2MarketSpec } from "./uniswap-v2-market";
@@ -73,6 +73,9 @@ export type RunCrosschainInput = {
 };
 
 const TRANSFER_TOPIC = id("Transfer(address,address,uint256)");
+const DEPOSIT_TOPIC = id("Deposit(address,uint256)");
+/** WETH9 deposit(). */
+const WRAP_DATA = "0xd0e30db0";
 const padAddr = (a: string) => "0x" + "0".repeat(24) + a.toLowerCase().slice(2);
 const lc = (s: string) => s.toLowerCase();
 const fail = (code: string, extra: Record<string, unknown> = {}): never => { throw Object.assign(new Error(code), extra); };
@@ -97,7 +100,10 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   const req = plan.request;
   let state = input.state ?? newCrosschainState(plan, candidate, Math.floor(Date.now() / 1000));
   if (state.candidateId !== candidate.id || state.steps.length !== candidate.steps.length || state.steps.some((s, i) => s.kind !== candidate.steps[i].kind || s.chainId !== candidate.steps[i].chainId)
-    || state.request.account !== req.account || state.request.recipient !== req.recipient || state.request.amountIn !== req.amountIn.toString() || state.request.tokenIn !== req.tokenIn || state.request.tokenOut !== req.tokenOut) fail("CROSSCHAIN_STATE_INVALID");
+    || state.request.account !== req.account || state.request.recipient !== req.recipient || state.request.amountIn !== req.amountIn.toString() || state.request.tokenIn !== req.tokenIn || state.request.tokenOut !== req.tokenOut
+    || (state.request.nativeIn === true) !== (req.nativeIn === true)
+    // A wrap step exists exactly when the user starts from the native coin, and only as the first step.
+    || (req.nativeIn === true) !== (state.steps[0]?.kind === "wrap") || state.steps.some((s, i) => s.kind === "wrap" && (i !== 0 || s.chainId !== req.fromChainId))) fail("CROSSCHAIN_STATE_INVALID");
   const save = async (next: CrosschainState) => { state = next; await input.onState(state); };
   if (!input.state) await save(state);
 
@@ -188,6 +194,8 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
       if (step.kind === "burn") burnAmount = BigInt(built.plan === undefined ? 0 : (built.plan as CctpBurnPlan).amount);
       if (step.kind === "across-deposit") burnAmount = (built.plan as AcrossDepositPlan).amount;
       if (calls.length === 0) fail("CROSSCHAIN_STATE_INVALID");
+      // Only the wrap call moves native value, and it moves exactly the requested amount.
+      if (step.kind === "wrap" ? calls.length !== 1 || built.approval !== undefined || calls[0].value !== req.amountIn : calls.some(c => c.value !== 0n) || (built.approval !== undefined && built.approval.value !== 0n)) fail("CROSSCHAIN_STATE_INVALID");
       await ensureChain(step.chainId, i, step.kind);
       const needsApproval = built.approval ? !(await allowanceCovers(step.chainId, built.approval.token, built.approval.spender, built.approval.amount)) : false;
       const strip = (c: StepCall): WalletCall => ({ to: c.to, data: c.data, value: c.value });
@@ -223,6 +231,12 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
     const nowSeconds = await now();
     const common = { slippageBps, nowSeconds, readers, v2Markets, v3Venues };
     switch (step.kind) {
+      case "wrap": {
+        // The wrapped token comes from the constant table only, never from the state or the plan.
+        const w = CROSSCHAIN_WRAPPED_NATIVE[step.chainId];
+        if (!w || req.nativeIn !== true || step.chainId !== req.fromChainId || lc(w) !== lc(req.tokenIn)) return fail("CROSSCHAIN_STATE_INVALID");
+        return { chainId: step.chainId, calls: [{ to: getAddress(w), data: WRAP_DATA, value: req.amountIn }], expectedOut: req.amountIn, minOut: req.amountIn, plan: undefined };
+      }
       case "swap": return buildSwapStep({ ...common, chainId: step.chainId, tokenIn: req.tokenIn, tokenOut: req.tokenOut, amountIn: req.amountIn, recipient: req.recipient, route: candidate.sourceRoute ?? undefined });
       case "source-swap": return buildSourceSwapStep({ ...common, chainId: step.chainId, tokenIn: req.tokenIn, amountIn: req.amountIn, account: req.account, route: candidate.sourceRoute ?? undefined, ...(acr ? { bridgeToken: acr.sourceToken } : {}) });
       case "burn": {
@@ -278,6 +292,14 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   function measure(i: number, receipt: AgreedReceipt): { amountIn?: bigint; amountOut: bigint; across?: AcrossStateRecord } {
     const step = state.steps[i];
     switch (step.kind) {
+      case "wrap": {
+        const wrappedToken = CROSSCHAIN_WRAPPED_NATIVE[step.chainId];
+        if (!wrappedToken) return fail("CROSSCHAIN_STATE_INVALID");
+        // WETH9 Deposit(address indexed dst, uint256 wad), from the wrapped token itself, for this account and exactly this amount.
+        const ok = receipt.logs.some(l => lc(l.address) === lc(wrappedToken) && l.topics.length === 2 && lc(l.topics[0]) === DEPOSIT_TOPIC && lc(l.topics[1]) === padAddr(req.account) && /^0x[0-9a-f]{64}$/i.test(l.data) && BigInt(l.data) === req.amountIn);
+        if (!ok) fail("CROSSCHAIN_OUTPUT_UNREADABLE");
+        return { amountIn: req.amountIn, amountOut: req.amountIn };
+      }
       case "swap": { const out = receivedFromLogs(receipt.logs, req.tokenOut, req.recipient); if (out <= 0n) fail("CROSSCHAIN_OUTPUT_UNREADABLE"); return { amountIn: req.amountIn, amountOut: out }; }
       case "source-swap": { const out = receivedFromLogs(receipt.logs, acr ? acr.sourceToken : src!.usdc, req.account); if (out <= 0n) fail("CROSSCHAIN_OUTPUT_UNREADABLE"); return { amountIn: req.amountIn, amountOut: out }; }
       case "burn": { const a = BigInt(step.amountIn ?? fail("CROSSCHAIN_STATE_INVALID")); return { amountIn: a, amountOut: a }; }

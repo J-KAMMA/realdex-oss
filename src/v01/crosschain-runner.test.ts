@@ -1,7 +1,7 @@
 import { Interface, id } from "ethers";
 import { describe, expect, it } from "vitest";
 import { CCTP_V2_CHAINS, addressToBytes32, encodeCctpV2Message, type CctpFees } from "./cctp-v2";
-import { parseCrosschainState, planCrosschain, type CrosschainCandidate, type CrosschainPlan, type CrosschainState } from "./crosschain";
+import { NATIVE_TOKEN, parseCrosschainState, planCrosschain, type CrosschainCandidate, type CrosschainPlan, type CrosschainState } from "./crosschain";
 import { runCrosschain, type CrosschainWallet, type RunnerReaders, type RunnerStatusCode, type WalletCall } from "./crosschain-runner";
 import type { V2MarketSpec } from "./uniswap-v2-market";
 
@@ -12,6 +12,7 @@ const ACCOUNT = "0x" + "ab".repeat(20), RECIPIENT = "0x" + "cd".repeat(20);
 const NOW = 1_800_000_000, E18 = 10n ** 18n, E6 = 10n ** 6n;
 const pad = (v: bigint | string) => (typeof v === "string" ? v.slice(2).toLowerCase() : v.toString(16)).padStart(64, "0");
 const TRANSFER = id("Transfer(address,address,uint256)");
+const DEPOSIT = id("Deposit(address,uint256)");
 const BURN = new Interface(["function depositForBurn(uint256 amount, uint32 destinationDomain, bytes32 mintRecipient, address burnToken, bytes32 destinationCaller, uint256 maxFee, uint32 minFinalityThreshold)"]);
 
 function mk(chain: typeof BASE, idn: string, wethAddr: string, rW: bigint, rU: bigint, n: number): { market: V2MarketSpec; rBase: bigint; rQuote: bigint } {
@@ -21,8 +22,8 @@ const POOLS = [mk(BASE, "base-a", WETH_BASE, 1000n * E18, 3_000_000n * E6, 1), m
 const markets = POOLS.map(p => p.market);
 
 type Receipt = { status: boolean; blockHash: string; logs: { address: string; topics: string[]; data: string }[] };
-type Sim = { receipts: Map<string, Receipt>; pendingPolls: number; failSwapOnBase: boolean; allowance: bigint; attestPolls: number; fetches: number; sends: { chainId: number; call: WalletCall; batch: boolean }[]; n: number };
-const newSim = (): Sim => ({ receipts: new Map(), pendingPolls: 0, failSwapOnBase: false, allowance: 0n, attestPolls: 0, fetches: 0, sends: [], n: 0 });
+type Sim = { receipts: Map<string, Receipt>; pendingPolls: number; failSwapOnBase: boolean; wrapLog: "ok" | "missing" | "wrong-amount" | "wrong-dst" | "wrong-emitter"; allowance: bigint; attestPolls: number; fetches: number; sends: { chainId: number; call: WalletCall; batch: boolean }[]; n: number };
+const newSim = (): Sim => ({ receipts: new Map(), pendingPolls: 0, failSwapOnBase: false, wrapLog: "ok", allowance: 0n, attestPolls: 0, fetches: 0, sends: [], n: 0 });
 
 const transfer = (token: string, from: string, to: string, v: bigint) => ({ address: token, topics: [TRANSFER, "0x" + pad(from), "0x" + pad(to)], data: "0x" + pad(v) });
 
@@ -75,7 +76,10 @@ function wallet(sim: Sim, plan: CrosschainPlan, over: { account?: string; chain?
     const hash = "0x" + (++sim.n + 0x1000).toString(16).padStart(64, "0");
     const t = lc(call.to);
     let logs: Receipt["logs"] = [], status = true;
-    if (POOLS.some(p => lc(p.market.router!) === t)) {
+    if (t === lc(WETH_BASE) && call.data === "0xd0e30db0") {
+      const mode = sim.wrapLog;
+      if (mode !== "missing") logs = [{ address: mode === "wrong-emitter" ? "0x" + "55".repeat(20) : WETH_BASE, topics: [DEPOSIT, "0x" + pad(mode === "wrong-dst" ? RECIPIENT : ACCOUNT)], data: "0x" + pad(mode === "wrong-amount" ? call.value - 1n : call.value) }];
+    } else if (POOLS.some(p => lc(p.market.router!) === t)) {
       if (chainId === 8453) { logs = [transfer(BASE.usdc, "0x" + "11".repeat(20), ACCOUNT, 111n * E6)]; status = !sim.failSwapOnBase; }
       else logs = [transfer(WETH_ARB, "0x" + "22".repeat(20), RECIPIENT, 5n * E18)];
     } else if (t === lc(ARB.messageTransmitter)) logs = [transfer(ARB.usdc, "0x" + "0".repeat(40), ACCOUNT, mintedFor(sim))];
@@ -223,5 +227,70 @@ describe("runCrosschain", () => {
     await r.promise;
     const other = { ...r.states[0], candidateId: "other" };
     await expect(run(newSim(), p, wallet(sim, p.plan), { state: other }).promise).rejects.toThrow("CROSSCHAIN_STATE_INVALID");
+  });
+});
+
+describe("runCrosschain native coin in", () => {
+  async function setupNative(): Promise<{ plan: CrosschainPlan; candidate: CrosschainCandidate }> {
+    const sim = newSim();
+    const plan = await planCrosschain({ from: { chainId: 8453, token: NATIVE_TOKEN, amount: E18 }, to: { chainId: 42161, token: WETH_ARB }, recipient: RECIPIENT, account: ACCOUNT, v2Markets: markets, v3Venues: [], readers: readers(sim, undefined as never), fees, nowSeconds: NOW });
+    return { plan, candidate: plan.candidates.find(c => c.speed === "standard")! };
+  }
+
+  it("sends exactly one deposit() call carrying the amount, then runs the rest with no native value", async () => {
+    const sim = newSim(), p = await setupNative();
+    expect(p.candidate.steps[0].kind).toBe("wrap");
+    const final = await run(sim, p, wallet(sim, p.plan)).promise;
+    expect(final.steps.every(s => s.status === "confirmed")).toBe(true);
+    expect(final.request.nativeIn).toBe(true);
+    expect(sim.sends[0]).toMatchObject({ chainId: 8453, batch: false });
+    expect(sim.sends[0].call.to.toLowerCase()).toBe(WETH_BASE);
+    expect(sim.sends[0].call.data).toBe("0xd0e30db0");
+    expect(sim.sends[0].call.value).toBe(E18);
+    expect(sim.sends.filter(s => s.call.value !== 0n)).toHaveLength(1);
+    expect(final.steps[0].amountIn).toBe(E18.toString());
+    expect(final.steps[0].amountOut).toBe(E18.toString());
+    expect(sim.sends[1].call.to.toLowerCase()).toBe(WETH_BASE); // the next step starts with the WETH approval
+    expect(sim.sends[1].call.value).toBe(0n);
+  });
+
+  for (const mode of ["missing", "wrong-amount", "wrong-dst", "wrong-emitter"] as const) {
+    it("fails with CROSSCHAIN_OUTPUT_UNREADABLE when the Deposit log is " + mode, async () => {
+      const sim = newSim(); sim.wrapLog = mode;
+      const p = await setupNative();
+      const r = run(sim, p, wallet(sim, p.plan));
+      await expect(r.promise).rejects.toThrow("CROSSCHAIN_OUTPUT_UNREADABLE");
+      expect(r.states.at(-1)!.steps[0].status).toBe("submitted");
+      expect(sim.sends).toHaveLength(1);
+    });
+  }
+
+  it("resumes after a confirmed wrap without wrapping again", async () => {
+    const sim = newSim(), p = await setupNative();
+    const first = run(sim, p, wallet(sim, p.plan));
+    await first.promise;
+    const snapshot = first.states.find(s => s.steps[0].status === "confirmed" && s.steps[1].status === "pending")!;
+    const before = sim.sends.length;
+    const final = await run(sim, p, wallet(sim, p.plan), { state: snapshot }).promise;
+    expect(final.steps.every(s => s.status === "confirmed")).toBe(true);
+    expect(sim.sends.slice(before).some(s => s.call.data === "0xd0e30db0")).toBe(false);
+  });
+
+  it("does not resend a submitted wrap on resume", async () => {
+    const sim = newSim(), p = await setupNative();
+    const first = run(sim, p, wallet(sim, p.plan));
+    await first.promise;
+    const snapshot = first.states.find(s => s.steps[0].status === "submitted")!;
+    const before = sim.sends.length;
+    await run(sim, p, wallet(sim, p.plan), { state: snapshot }).promise;
+    expect(sim.sends.slice(before).some(s => s.call.data === "0xd0e30db0")).toBe(false);
+  });
+
+  it("refuses a state that disagrees with the plan about native input", async () => {
+    const sim = newSim(), p = await setupNative();
+    const r = run(sim, p, wallet(sim, p.plan));
+    await r.promise;
+    const { nativeIn: _n, ...rest } = r.states[0].request;
+    await expect(run(newSim(), p, wallet(sim, p.plan), { state: { ...r.states[0], request: rest } }).promise).rejects.toThrow("CROSSCHAIN_STATE_INVALID");
   });
 });
