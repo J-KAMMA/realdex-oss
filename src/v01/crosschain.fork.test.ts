@@ -4,7 +4,7 @@ import { AbiCoder, Interface, SigningKey, Wallet, hexlify, id, keccak256, random
 import { ACROSS_CHAINS, acrossRelayDataFromRecord, type AcrossQuote, type AcrossQuoteRequest } from "./across";
 import { CCTP_V2_CHAINS, encodeCctpV2Message, parseCctpV2Message, type CctpFees } from "./cctp-v2";
 import { runCrosschain, type CrosschainWallet, type RunnerReaders } from "./crosschain-runner";
-import { NATIVE_TOKEN, advanceCrosschainState, parseCrosschainState, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, newCrosschainState, nextCrosschainStep, planCrosschain, usdcMintedFromLogs, type StepCall } from "./crosschain";
+import { NATIVE_TOKEN, advanceCrosschainState, parseCrosschainState, buildBurnStep, buildDestinationSwapStep, buildMintStep, buildSourceSwapStep, buildSwapStep, newCrosschainState, nextCrosschainStep, planCrosschain, usdcMintedFromLogs, type StepCall } from "./crosschain";
 import marketExample from "./market-list.example.json";
 import { parseMarketList } from "./uniswap-v2-market";
 import type { V2Readers } from "./v2-route";
@@ -375,6 +375,75 @@ describe("swap + CCTP bridge + swap, Base WETH to Arbitrum WETH, on mainnet fork
     expect(await base.view(BASE.usdc, ERC20.encodeFunctionData("allowance", [account, plan.approval.spender]))).toBe(0n);
     expect(await wethOf(base, BASE.usdc, account)).toBe(0n);
   }, 900_000);
+
+  it("planner-driven split: plan 30 cbBTC -> USDC on the Base fork, execute at once through runCrosschain; a swap held past its deadline is refused as too old", async () => {
+    const recipient = Wallet.createRandom().address;
+    const venue = v3Venues.filter(v => v.id === "base-univ3"), noMarkets: typeof v2Markets = [];
+    const CBBTC = "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"; // two liquid tiers (500, 3000) against USDC, so the planner splits it
+    const cb = (n: bigint) => n * 10n ** 8n;
+    const fund = async (amount: bigint) => {
+      const hex = "0x" + amount.toString(16).padStart(64, "0");
+      await base.call("anvil_dealERC20", [account, CBBTC, hex]);
+    };
+    const planFor = async (amount: bigint) => planCrosschain({ from: { chainId: 8453, token: CBBTC, amount }, to: { chainId: 8453, token: BASE.usdc }, recipient, account, v2Markets: noMarkets, v3Venues: venue, readers, nowSeconds: await chainTime(base) });
+    // The first plan loads the pools of the fork (slow on a public host); later ones are local. The smallest size that splits is used.
+    let amountIn = 0n, plan = await planFor(cb(1n));
+    for (const size of [30n, 10n, 60n]) {
+      amountIn = cb(size); plan = await planFor(amountIn);
+      if (plan.candidates[0]?.sourceRoute?.kind === "v3split") break;
+    }
+    expect(plan.rejections).toEqual([]);
+    const chosen = plan.candidates[0];
+    expect(chosen.sourceRoute?.kind).toBe("v3split");
+    await fund(amountIn * 2n);
+    plan = await planFor(amountIn); // warm: quick, so the deadline cannot pass between planning and sending
+    const run = plan.candidates[0];
+    expect(run.sourceRoute?.kind).toBe("v3split");
+
+    // Chain time moves one second per block instead of with the wall clock. An idle fork's latest block is minutes old by the time the swap is mined,
+    // so a deadline built from it expired and the first version of this test reverted with "Transaction too old" (see the late-swap check below).
+    await base.call("anvil_setBlockTimestampInterval", [1]);
+    // 1. Execute at once. On a revert, report the node's own reason, the deadline and the block time.
+    const sent: StepCall[] = [];
+    const wallet = acrossWallet();
+    const MC = new Interface(["function multicall(uint256 deadline, bytes[] data) payable returns (bytes[] results)", "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params) payable returns (uint256 amountOut)", "function exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) params) payable returns (uint256 amountOut)"]);
+    const final = await runCrosschain({
+      plan, candidate: run, readers: runnerReaders, v2Markets: noMarkets, v3Venues: venue, nowSeconds: () => chainTime(base),
+      onState: () => {}, sleep: ms => new Promise(r => setTimeout(r, Math.min(ms, 200))), receiptPollMs: 200, receiptTimeoutMs: 60_000,
+      wallet: { ...wallet, send: async (chainId, c) => {
+        sent.push(c);
+        const hash = await wallet.send(chainId, c);
+        let receipt = null;
+        for (let i = 0; i < 50 && !receipt; i++) { receipt = await base.call("eth_getTransactionReceipt", [hash]); if (!receipt) await new Promise(r => setTimeout(r, 200)); }
+        if (receipt?.status !== "0x1") {
+          const block = await base.call("eth_getBlockByNumber", [receipt?.blockNumber ?? "latest", false]);
+          const deadline = c.data.startsWith(MC.getFunction("multicall")!.selector) ? MC.decodeFunctionData("multicall", c.data)[0] : null;
+          throw new Error(`REVERTED to=${c.to} deadline=${deadline} blockTime=${BigInt(block.timestamp)} trace=${JSON.stringify(await base.call("debug_traceTransaction", [hash, { tracer: "callTracer" }])).slice(0, 1500)}`);
+        }
+        return hash;
+      } },
+    });
+    expect(final.steps.every(st => st.status === "confirmed")).toBe(true);
+    const swapCall = sent.find(c => c.to.toLowerCase() !== CBBTC.toLowerCase())!;
+    const [deadline, calls] = MC.decodeFunctionData("multicall", swapCall.data) as unknown as [bigint, string[]];
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    const legs = calls.map(d => MC.parseTransaction({ data: d })!.args[0]);
+    expect(legs.reduce((t, l) => t + BigInt(l.amountIn), 0n)).toBe(amountIn);
+    expect(sent.filter(c => c.to.toLowerCase() === CBBTC.toLowerCase())).toHaveLength(1);
+    const got = await wethOf(base, BASE.usdc, recipient);
+    expect(got).toBeGreaterThanOrEqual(legs.reduce((t, l) => t + BigInt(l.amountOutMinimum), 0n));
+    expect(got).toBe(BigInt(final.steps[0].amountOut!));
+    expect(BigInt(await chainTime(base))).toBeLessThanOrEqual(deadline);
+
+    // 2. The same swap held past its deadline: the node refuses it for the deadline and for nothing else.
+    const step = await buildSwapStep({ chainId: 8453, tokenIn: CBBTC, tokenOut: BASE.usdc, amountIn, recipient, nowSeconds: await chainTime(base), readers, v2Markets: noMarkets, v3Venues: venue });
+    expect(step.plan.kind).toBe("v3split");
+    expect((await base.send(account, step.approval!)).status).toBe("0x1");
+    await base.call("evm_mine", [Number(await chainTime(base)) + 400]);
+    const late = await base.call("eth_call", [{ from: account, to: step.calls[0].to, data: step.calls[0].data }, "latest"]).then(() => "no revert", e => (e as Error).message);
+    console.log("LATE-REVERT", late);
+    expect(late).toContain("Transaction too old");
+  }, 1_800_000);
 
   it("native ETH in: CCTP route ETH on Base -> WETH on Arbitrum wraps first and delivers to the recipient", async () => {
     const recipient = Wallet.createRandom().address;
