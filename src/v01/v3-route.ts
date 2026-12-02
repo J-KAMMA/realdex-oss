@@ -3,6 +3,7 @@ import { assertDistinctPublicRpcEndpoints } from "../release/evm-json-rpc-reader
 import { isRpcReadFailure } from "./price-history";
 import type { V2MarketSpec } from "./uniswap-v2-market";
 import { quoteWoofiVenues, type WoofiRouteQuote, type WoofiVenueSpec } from "./woofi-route";
+import { quoteDodoVenues, type DodoLeg, type DodoRouteQuote, type DodoSearch } from "./dodo-route";
 import { quoteSolidlyVenues, type SolidlyLeg, type SolidlyRouteQuote, type SolidlyVenueSpec } from "./solidly-route";
 import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, bestV2Route, readV2PairState, type V2Readers, type V2RouteQuote } from "./v2-route";
 
@@ -500,7 +501,9 @@ export type UnifiedSolidlyRoute = UnifiedRouteBase & { kind: "solidly"; quote: S
 export type UnifiedV3SplitRoute = UnifiedRouteBase & { kind: "v3split"; quote: V3SplitRouteQuote; planner: { kind: "v3split"; venueId: string; legs: { path: string[]; fees: number[]; amountIn: bigint }[] } };
 /** One hop through the WOOFi pool; path and fees (millionths) are repeated at the top of the planner like the others. */
 export type UnifiedWoofiRoute = UnifiedRouteBase & { kind: "woofi"; quote: WoofiRouteQuote; planner: { kind: "woofi"; venueId: string; path: string[]; fees: number[] } };
-export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute | UnifiedV3SplitRoute | UnifiedWoofiRoute;
+/** DODO V2 pools through DODOV2Proxy02; `fees` are the pools' LP fees in millionths. Only the sender can receive the output (see dodo-route.ts). */
+export type UnifiedDodoRoute = UnifiedRouteBase & { kind: "dodo"; quote: DodoRouteQuote; planner: { kind: "dodo"; venueId: string; legs: DodoLeg[]; path: string[]; fees: number[] } };
+export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute | UnifiedV3SplitRoute | UnifiedWoofiRoute | UnifiedDodoRoute;
 
 /**
  * One best-first list of V2 and V3 candidates for a token pair on one chain. `planner` says which
@@ -514,18 +517,18 @@ export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute
  * search to the next: when any read fails, the whole search runs once more, and only a venue that
  * fails both times is left out.
  */
-export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = []): Promise<UnifiedRoute[]> {
+export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = [], dodo?: DodoSearch): Promise<UnifiedRoute[]> {
   for (let attempt = 0; ; attempt++) {
     let failed = false;
     const watch = <R>(read: Promise<R>): Promise<R> => read.catch(error => { if (isRpcReadFailure(error)) failed = true; throw error; });
     const watched: V2Readers = { ...readers, chainId: rpcs => watch(readers.chainId(rpcs)), head: rpcs => watch(readers.head(rpcs)), call: (rpcs, to, data, block) => watch(readers.call(rpcs, to, data, block)) };
-    const routes = await bestRouteOnce(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, watched, chainId, extraIntermediates, solidlyVenues, onlyTheseIntermediates, woofiVenues);
+    const routes = await bestRouteOnce(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, watched, chainId, extraIntermediates, solidlyVenues, onlyTheseIntermediates, woofiVenues, dodo);
     if (!failed) return routes;
     if (attempt >= 1) return routes;
   }
 }
 
-async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[], solidlyVenues: readonly SolidlyVenueSpec[], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = []): Promise<UnifiedRoute[]> {
+async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[], solidlyVenues: readonly SolidlyVenueSpec[], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = [], dodo?: DodoSearch): Promise<UnifiedRoute[]> {
   if (typeof amountIn !== "bigint" || amountIn <= 0n) throw new Error("V3_AMOUNT_INVALID");
   const a = normalize(tokenIn), b = normalize(tokenOut);
   if (a === b) throw new Error("V3_ROUTE_INVALID");
@@ -539,17 +542,20 @@ async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: reado
   const readReserves = async (m: V2MarketSpec) => { try { const s = await readV2PairState(m, readers); return { reserveBase: s.reserveBase, reserveQuote: s.reserveQuote }; } catch { return { reserveBase: 0n, reserveQuote: 0n }; } };
   const solidlyHere = solidlyVenues.filter(v => v.chainId === chainId);
   const woofiHere = woofiVenues.filter(v => v.chainId === chainId);
-  const [v2, venueQuotes, solidly, woofi] = await Promise.all([
+  const dodoSearch = dodo ? { ...dodo, venues: dodo.venues.filter(v => v.chainId === chainId) } : null;
+  const [v2, venueQuotes, solidly, woofi, dodoQuotes] = await Promise.all([
     markets.length ? bestV2Route(markets, a, b, amountIn, readReserves, chainId) : Promise.resolve([] as V2RouteQuote[]),
     Promise.all(venues.map(v => quoteVenue(v, a, b, amountIn, intermediates, readers).catch(() => ({ routes: [] as V3RouteQuote[], split: null as V3SplitRouteQuote | null })))),
     solidlyHere.length ? quoteSolidlyVenues(solidlyHere, a, b, amountIn, intermediates, readers).catch(() => [] as SolidlyRouteQuote[]) : Promise.resolve([] as SolidlyRouteQuote[]),
     woofiHere.length ? quoteWoofiVenues(woofiHere, a, b, amountIn, readers).catch(() => [] as WoofiRouteQuote[]) : Promise.resolve([] as WoofiRouteQuote[]),
+    dodoSearch?.venues.length ? quoteDodoVenues(dodoSearch, a, b, amountIn, intermediates, readers).catch(() => [] as DodoRouteQuote[]) : Promise.resolve([] as DodoRouteQuote[]),
   ]);
   const v3 = venueQuotes.flatMap(x => x.routes), v3split = venueQuotes.flatMap(x => (x.split ? [x.split] : []));
   const routes: UnifiedRoute[] = [
     ...v2.map((q): UnifiedV2Route => ({ kind: "v2", id: q.id, label: q.legs.map(id => label.get(id) ?? id).join(" → "), chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: q.priceImpactBps, best: false, quote: q, planner: { kind: "v2", marketIds: [...q.legs] } })),
     ...v3.map((q): UnifiedV3Route => ({ kind: "v3", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "v3", venueId: q.venueId, path: [...q.path], fees: [...q.fees] } })),
     ...v3split.map((q): UnifiedV3SplitRoute => ({ kind: "v3split", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "v3split", venueId: q.venueId, legs: q.legs.map(l => ({ path: [...l.path], fees: [...l.fees], amountIn: l.amountIn })) } })),
+    ...dodoQuotes.map((q): UnifiedDodoRoute => ({ kind: "dodo", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "dodo", venueId: q.venueId, legs: q.legs.map(l => ({ ...l })), path: [...q.path], fees: [...q.fees] } })),
     ...solidly.map((q): UnifiedSolidlyRoute => ({ kind: "solidly", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "solidly", venueId: q.venueId, routes: q.legs.map(l => ({ ...l })), path: [...q.path], fees: [...q.fees] } })),
     ...woofi.map((q): UnifiedWoofiRoute => ({ kind: "woofi", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: 1, priceImpactBps: null, best: false, quote: q, planner: { kind: "woofi", venueId: q.venueId, path: [...q.path], fees: [...q.fees] } })),
   ];

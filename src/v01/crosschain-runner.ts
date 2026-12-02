@@ -14,6 +14,7 @@ import type { V2Readers } from "./v2-route";
 import type { V3VenueSpec } from "./v3-route";
 import type { SolidlyVenueSpec } from "./solidly-route";
 import type { WoofiVenueSpec } from "./woofi-route";
+import type { DodoVenueSpec } from "./dodo-route";
 
 // Executes a chosen crosschain candidate step by step and resumes from a saved CrosschainState.
 // The wallet is injected, so the RealDEX screen and the Hub wallet can both drive it. Before every
@@ -64,6 +65,8 @@ export type RunCrosschainInput = {
   solidlyVenues?: readonly SolidlyVenueSpec[];
   /** WOOFi venues the plan was searched with; a route that names one needs it here to be built. */
   woofiVenues?: readonly WoofiVenueSpec[];
+  /** DODO V2 venues the plan was searched with; a route that names one needs it here to be built. */
+  dodoVenues?: readonly DodoVenueSpec[];
   /** Circle's fee table; needed only by CCTP candidates. */
   fees?: CctpFees | (() => Promise<CctpFees>);
   /** Across candidates: how a fresh quote is read right before the deposit, and how long one run waits for the relayer (the deadline itself is chain time and ends the wait for good). */
@@ -103,6 +106,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   const { plan, candidate, wallet, readers, v2Markets, v3Venues } = input;
   const solidlyVenues = input.solidlyVenues ?? [];
   const woofiVenues = input.woofiVenues ?? [];
+  const dodoVenues = input.dodoVenues ?? [];
   const sleep = input.sleep ?? defaultSleep;
   const pollMs = input.receiptPollMs ?? 3_000, timeoutMs = input.receiptTimeoutMs ?? 10 * 60_000;
   const req = plan.request;
@@ -120,7 +124,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   const acr = candidate.kind === "across" ? candidate.stages.across ?? null : null;
   const aSrc = ACROSS_CHAINS[req.fromChainId], aDst = ACROSS_CHAINS[req.toChainId];
   const src: CctpV2Chain | undefined = CCTP_V2_CHAINS[req.fromChainId], dst: CctpV2Chain | undefined = CCTP_V2_CHAINS[req.toChainId];
-  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? ACROSS_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? solidlyVenues.find(v => v.chainId === chainId)?.rpcs ?? woofiVenues.find(v => v.chainId === chainId)?.rpcs ?? [];
+  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? ACROSS_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? solidlyVenues.find(v => v.chainId === chainId)?.rpcs ?? woofiVenues.find(v => v.chainId === chainId)?.rpcs ?? dodoVenues.find(v => v.chainId === chainId)?.rpcs ?? [];
   const slippageBps = req.slippageBps;
   let burnPlanInMemory: CctpBurnPlan | null = null;
 
@@ -237,7 +241,8 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   async function buildFor(i: number): Promise<BuiltStep<unknown>> {
     const step = state.steps[i];
     const nowSeconds = await now();
-    const common = { slippageBps, nowSeconds, readers, v2Markets, v3Venues, solidlyVenues, woofiVenues };
+    // `sender` is the account that signs every step; DODO's proxy pays its sender, so it is used only where the output goes to that account.
+    const common = { slippageBps, nowSeconds, readers, v2Markets, v3Venues, solidlyVenues, woofiVenues, dodoVenues, sender: req.account };
     switch (step.kind) {
       case "wrap": {
         // The wrapped token comes from the constant table only, never from the state or the plan.
