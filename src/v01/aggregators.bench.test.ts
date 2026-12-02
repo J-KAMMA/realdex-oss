@@ -20,6 +20,7 @@ const USDC: Record<number, string> = { 1: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE360
 type Trade = { name: string; chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; dIn: number };
 const e = (n: number, d: number) => BigInt(Math.round(n * 1e6)) * 10n ** BigInt(d - 6);
 const TRADES: Trade[] = [
+  /* BENCH_ONLY narrows the trades by name. */
   { name: "Base ETH>USDC 0.1", chainId: 8453, tokenIn: N, tokenOut: USDC[8453], amountIn: e(0.1, 18), dIn: 18 },
   { name: "Base ETH>USDC 1", chainId: 8453, tokenIn: N, tokenOut: USDC[8453], amountIn: e(1, 18), dIn: 18 },
   { name: "Base ETH>USDC 10", chainId: 8453, tokenIn: N, tokenOut: USDC[8453], amountIn: e(10, 18), dIn: 18 },
@@ -57,7 +58,7 @@ const bps = (a: bigint, b: bigint) => (b === 0n ? NaN : Number(((a - b) * 1_000_
 it.skipIf(process.env.BENCH !== "1")("compares RealDEX with keyless aggregators", { timeout: 1_800_000 }, async () => {
   const rows: Record<string, unknown>[] = [];
   const hints = kyberRouteHints();
-  for (const t of TRADES) {
+  for (const t of TRADES.filter((x) => !process.env.BENCH_ONLY || x.name.includes(process.env.BENCH_ONLY))) {
     const row: Record<string, unknown> = { trade: t.name };
     const dOut = await decimalsOf(t.chainId, t.tokenOut).catch(() => 18);
     const take = async (name: string, f: () => Promise<bigint>) => { const t0 = Date.now(); try { row[name] = (await f()).toString(); } catch (err) { row[name] = "ERR " + String((err as Error).message).slice(0, 40); } row[name + "Ms"] = Date.now() - t0; };
