@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agreedCall, rpc, noteRpcBusy, agreedAnswers, SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
+import { agreedCall, rpc, setStableReadStore, noteRpcBusy, agreedAnswers, SWAP_TOPIC, agreedLogs, readV01Market, spotPrice, toCandles, tradeFromLog } from "./price-history";
 
 const AMBR = "0x5e3b07b3D6c6A8F77803735cE7c2D0e86Bb7079D";
 const JADE = "0xccdC2882207e499dB5a881E2f52EFf058D545E3f";
@@ -144,5 +144,35 @@ describe("stable reads", () => {
     await rpc("https://a.example", "eth_chainId", [], make());
     await rpc("https://a.example", "eth_chainId", [], make());
     expect(calls).toBe(2);
+  });
+});
+
+describe("stable read store", () => {
+  const answer = (result: string) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+  it("answers from the store after a reload, saves new answers, and ignores damaged or expired rows", async () => {
+    const real = globalThis.fetch;
+    let calls = 0; let saved = "";
+    globalThis.fetch = (async () => { calls++; return answer("0x2105"); }) as unknown as typeof fetch;
+    try {
+      const now = Date.now();
+      setStableReadStore({ load: () => JSON.stringify([["https://s.example|chainId", "0xa4b1", now + 60_000], ["https://t.example|chainId", "0x1", now - 1], ["bad"], ["https://u.example|chainId", "<script>", now + 60_000]]), save: text => { saved = text; } });
+      expect(await rpc("https://s.example", "eth_chainId", [])).toBe("0xa4b1");
+      expect(calls).toBe(0);
+      expect(await rpc("https://t.example", "eth_chainId", [])).toBe("0x2105");
+      expect(await rpc("https://u.example", "eth_chainId", [])).toBe("0x2105");
+      expect(calls).toBe(2);
+      await new Promise(r => setTimeout(r, 1_100));
+      const rows = JSON.parse(saved) as [string, string, number][];
+      expect(rows.map(r => r[0]).sort()).toEqual(["https://s.example|chainId", "https://t.example|chainId", "https://u.example|chainId"]);
+      setStableReadStore({ load: () => "{not json", save: () => {} });
+      expect(await rpc("https://v.example", "eth_chainId", [])).toBe("0x2105");
+    } finally { setStableReadStore(null); globalThis.fetch = real; }
+  });
+  it("is not used with a fetch passed in by the caller", async () => {
+    let loads = 0; let calls = 0;
+    setStableReadStore({ load: () => { loads++; return "[]"; }, save: () => {} });
+    try { await rpc("https://w.example", "eth_chainId", [], (async () => { calls++; return answer("0x1"); }) as unknown as typeof fetch); }
+    finally { setStableReadStore(null); }
+    expect(loads).toBe(0); expect(calls).toBe(1);
   });
 });

@@ -70,6 +70,40 @@ const STABLE_SELECTORS = new Set(["0x0dfe1681", "0xd21220a7", "0xddca3f43", "0xc
 export const RPC_STABLE_TTL_MS = 3_600_000;
 const STABLE_MAX = 20_000;
 const stableAnswers = new WeakMap<typeof fetch, Map<string, { value: unknown; until: number }>>();
+
+/** Where a page may keep stable answers between visits (for example localStorage). Off unless set. */
+export type StableReadStore = { load(): string | null; save(text: string): void };
+let stableStore: StableReadStore | null = null;
+let stored: Map<string, { value: string; until: number }> | null = null;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+const STORE_MAX = 5_000;
+/** Keeps stable answers read with the page's own fetch in `store` too; null turns it off. */
+export function setStableReadStore(store: StableReadStore | null): void { stableStore = store; stored = null; }
+const storedAnswers = (): Map<string, { value: string; until: number }> => {
+  if (stored) return stored;
+  stored = new Map();
+  try {
+    const rows = JSON.parse(stableStore?.load() ?? "[]") as unknown;
+    const now = Date.now();
+    if (Array.isArray(rows)) for (const row of rows.slice(0, STORE_MAX)) {
+      if (!Array.isArray(row) || row.length !== 3) continue;
+      const [k, v, until] = row as unknown[];
+      if (typeof k === "string" && k.length < 600 && typeof v === "string" && /^0x[0-9a-f]{1,128}$/i.test(v) && !/^0x0*$/i.test(v) && typeof until === "number" && until > now && until <= now + RPC_STABLE_TTL_MS) stored.set(k, { value: v, until });
+    }
+  } catch { /* a damaged store is ignored */ }
+  return stored;
+};
+const keepStored = (key: string, value: string, until: number): void => {
+  const map = storedAnswers();
+  if (map.size >= STORE_MAX) map.clear();
+  map.set(key, { value, until });
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    const now = Date.now();
+    try { stableStore?.save(JSON.stringify([...map].filter(([, x]) => x.until > now).map(([k, x]) => [k, x.value, x.until]))); } catch { /* the store is a convenience */ }
+  }, 1_000);
+};
 const stableKey = (endpoint: string, method: string, params: unknown[]): string => {
   if (method === "eth_chainId") return endpoint + "|chainId";
   if (method !== "eth_call") return "";
@@ -85,10 +119,14 @@ export async function rpc(endpoint: string, method: string, params: unknown[], f
   if (!kept) stableAnswers.set(fetchImpl, kept = new Map());
   const hit = kept.get(key);
   if (hit && hit.until > Date.now()) return hit.value;
+  const usesStore = stableStore !== null && fetchImpl === globalThis.fetch;
+  if (usesStore) { const saved = storedAnswers().get(key); if (saved && saved.until > Date.now()) { kept.set(key, saved); return saved.value; } }
   const value = await rpcFresh(endpoint, method, params, fetchImpl, retries);
   if (typeof value === "string" && !/^0x0*$/i.test(value)) {
     if (kept.size >= STABLE_MAX) kept.clear();
-    kept.set(key, { value, until: Date.now() + RPC_STABLE_TTL_MS });
+    const until = Date.now() + RPC_STABLE_TTL_MS;
+    kept.set(key, { value, until });
+    if (usesStore && /^0x[0-9a-f]{1,128}$/i.test(value)) keepStored(key, value, until);
   }
   return value;
 }
