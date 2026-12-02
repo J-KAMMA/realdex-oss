@@ -20,7 +20,7 @@ const USDC: Record<number, string> = { 1: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE360
 type Trade = { name: string; chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; dIn: number };
 const e = (n: number, d: number) => BigInt(Math.round(n * 1e6)) * 10n ** BigInt(d - 6);
 const TRADES: Trade[] = [
-  /* BENCH_ONLY narrows the trades by name. */
+  /* BENCH_ONLY narrows the trades by name (a "|" lists several). BENCH_NO_SOLIDLY=1 leaves Solidly and Slipstream venues out of the cross-chain planner, for before/after runs. */
   { name: "Base ETH>USDC 0.1", chainId: 8453, tokenIn: N, tokenOut: USDC[8453], amountIn: e(0.1, 18), dIn: 18 },
   { name: "Base ETH>USDC 1", chainId: 8453, tokenIn: N, tokenOut: USDC[8453], amountIn: e(1, 18), dIn: 18 },
   { name: "Base ETH>USDC 10", chainId: 8453, tokenIn: N, tokenOut: USDC[8453], amountIn: e(10, 18), dIn: 18 },
@@ -69,12 +69,12 @@ const bps = (a: bigint, b: bigint) => (b === 0n ? NaN : Number(((a - b) * 1_000_
 it.skipIf(process.env.BENCH !== "1")("compares RealDEX with keyless aggregators", { timeout: 1_800_000 }, async () => {
   const rows: Record<string, unknown>[] = [];
   const hints = kyberRouteHints();
-  for (const t of TRADES.filter((x) => !process.env.BENCH_ONLY || x.name.includes(process.env.BENCH_ONLY))) {
+  for (const t of TRADES.filter((x) => !process.env.BENCH_ONLY || process.env.BENCH_ONLY.split("|").some((n) => x.name.includes(n)))) {
     const row: Record<string, unknown> = { trade: t.name };
     const dOut = await decimalsOf(t.chainId, t.tokenOut).catch(() => 18);
     const take = async (name: string, f: () => Promise<bigint>) => { const t0 = Date.now(); try { row[name] = (await f()).toString(); } catch (err) { row[name] = "ERR " + String((err as Error).message).slice(0, 40); } row[name + "Ms"] = Date.now() - t0; };
     await take("realdexCross", async () => {
-      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints });
+      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, ...(process.env.BENCH_NO_SOLIDLY === "1" ? {} : { solidlyVenues: SOLIDLY }), readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints });
       const best = plan.candidates.map((c) => c.expectedOut).sort((a, b) => (a > b ? -1 : 1))[0];
       if (best === undefined) throw new Error(plan.rejections[0]?.code ?? "none");
       return best;
@@ -93,6 +93,8 @@ it.skipIf(process.env.BENCH !== "1")("compares RealDEX with keyless aggregators"
     const theirs = (["kyber", "paraswap", "lifi"] as const).map((k) => row[k]).filter((v): v is string => typeof v === "string" && !v.startsWith("ERR")).map(BigInt).sort((a, b) => (a > b ? -1 : 1))[0];
     row.gapBps = ours !== undefined && theirs !== undefined ? bps(ours, theirs) : null;
     const pub = typeof row.kyberPublic === "string" && !row.kyberPublic.startsWith("ERR") ? BigInt(row.kyberPublic) : undefined;
+    const cross = typeof row.realdexCross === "string" && !row.realdexCross.startsWith("ERR") ? BigInt(row.realdexCross) : undefined;
+    row.gapCrossBps = cross !== undefined && theirs !== undefined ? bps(cross, theirs) : null;
     row.gapPublicBps = ours !== undefined && pub !== undefined ? bps(ours, pub) : null;
     rows.push(row);
     console.log("ROW", JSON.stringify(row));

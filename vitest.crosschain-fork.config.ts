@@ -10,7 +10,7 @@ import { defineConfig } from "vitest/config";
 //   REALDEX_ANVIL=/path/to/anvil node node_modules/vitest/vitest.mjs run --config vitest.crosschain-fork.config.ts
 export default defineConfig({
   test: {
-    include: ["src/v01/crosschain.fork.test.ts"],
+    include: ["src/v01/crosschain.fork.test.ts", "src/v01/crosschain-slipstream.fork.test.ts"],
     environment: "node",
     minWorkers: 1,
     maxWorkers: 1,
