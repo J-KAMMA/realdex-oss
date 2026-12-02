@@ -36,6 +36,7 @@ const TRADES: Trade[] = [
   { name: "Base USDC>WETH 100k", chainId: 8453, tokenIn: USDC[8453], tokenOut: W[8453], amountIn: e(100000, 6), dIn: 6 },
   { name: "Base ETH>DEGEN 0.5", chainId: 8453, tokenIn: N, tokenOut: "0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed", amountIn: e(0.5, 18), dIn: 18 },
   { name: "Base cbBTC>USDC 0.1", chainId: 8453, tokenIn: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", tokenOut: USDC[8453], amountIn: e(0.1, 8), dIn: 8 },
+  { name: "Base AERO>USDC 1k", chainId: 8453, tokenIn: "0x940181a94A35A4569E4529A3CDfB74e38FD98631", tokenOut: USDC[8453], amountIn: e(1000, 18), dIn: 18 },
   { name: "Arb ETH>USDC 1", chainId: 42161, tokenIn: N, tokenOut: USDC[42161], amountIn: e(1, 18), dIn: 18 },
   { name: "Arb ETH>USDC 10", chainId: 42161, tokenIn: N, tokenOut: USDC[42161], amountIn: e(10, 18), dIn: 18 },
   { name: "Arb USDC>ARB 1k", chainId: 42161, tokenIn: USDC[42161], tokenOut: "0x912CE59144191C1204E64559FE8253a0e49E6548", amountIn: e(1000, 6), dIn: 6 },

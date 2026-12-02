@@ -1,4 +1,4 @@
-import { Interface, getAddress, keccak256, toUtf8Bytes } from "ethers";
+import { Interface, getAddress, keccak256, solidityPacked, toUtf8Bytes } from "ethers";
 import { assertDistinctPublicRpcEndpoints } from "../release/evm-json-rpc-reader";
 import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, type V2Readers } from "./v2-route";
 
@@ -77,9 +77,10 @@ const CL_POOL = new Interface([
   "function token0() view returns (address)", "function token1() view returns (address)", "function factory() view returns (address)",
   "function tickSpacing() view returns (int24)", "function liquidity() view returns (uint128)", "function fee() view returns (uint24)",
 ]);
-const CL_QUOTER = new Interface(["function quoteExactInputSingle((address tokenIn, address tokenOut, uint256 amountIn, int24 tickSpacing, uint160 sqrtPriceLimitX96) params) returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate)", "function factory() view returns (address)"]);
+const CL_QUOTER = new Interface(["function quoteExactInputSingle((address tokenIn, address tokenOut, uint256 amountIn, int24 tickSpacing, uint160 sqrtPriceLimitX96) params) returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate)", "function quoteExactInput(bytes path, uint256 amountIn) returns (uint256 amountOut, uint160[] sqrtPriceX96AfterList, uint32[] initializedTicksCrossedList, uint256 gasEstimate)", "function factory() view returns (address)"]);
 const CL_ROUTER = new Interface([
   "function factory() view returns (address)",
+  "function exactInput((bytes path, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum) params) payable returns (uint256 amountOut)",
   "function exactInputSingle((address tokenIn, address tokenOut, int24 tickSpacing, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params) payable returns (uint256 amountOut)",
 ]);
 
@@ -91,7 +92,7 @@ const wordBool = (data: string) => { const v = word(data); if (v > 1n) throw new
 const normalize = (value: string) => { try { if (!/^0x[0-9a-f]{40}$/i.test(value)) throw 0; return getAddress(value.toLowerCase()).toLowerCase(); } catch { throw new Error("SOLIDLY_ADDRESS_INVALID"); } };
 const isSpacing = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 1 && (n as number) <= MAX_TICK_SPACING;
 
-/** One hop. A classic leg is a Router `Route`; a leg with `tickSpacing` is a Slipstream pool (single hop only, `stable` false). */
+/** One hop. A classic leg is a Router `Route`; a leg with `tickSpacing` is a Slipstream pool (`stable` false). A route is all classic or all Slipstream of one factory, never mixed. */
 export type SolidlyLeg = { from: string; to: string; stable: boolean; factory: string; tickSpacing?: number };
 
 type SolidlyRef = Pick<SolidlyVenueSpec, "chainId" | "rpcs" | "factory" | "router" | "slipstream" | "slipstreamMore">;
@@ -105,7 +106,18 @@ function clSpacings(s: SolidlySlipstreamSpec, v: SolidlyRef, readers: V2Readers,
   if (!p) { p = readers.call(v.rpcs, s.factory, CL_FACTORY.encodeFunctionData("tickSpacings"), block).then(raw => (CL_FACTORY.decodeFunctionResult("tickSpacings", raw)[0] as bigint[]).map(Number)); ctx.spacings.set(key, p); }
   return p;
 }
-const isCl = (legs: readonly SolidlyLeg[]) => legs.length === 1 && legs[0].tickSpacing !== undefined;
+/** True for a route made only of Slipstream legs (one or two hops). */
+const isCl = (legs: readonly SolidlyLeg[]) => legs.length >= 1 && legs.every(l => l.tickSpacing !== undefined);
+
+/**
+ * Slipstream's own path encoding: token (20 bytes), int24 tickSpacing (3 bytes, big endian), token, ...
+ * It is only ever sent to a Slipstream SwapRouter's exactInput and QuoterV2's quoteExactInput,
+ * never to a Uniswap SwapRouter02 multicall.
+ */
+export function encodeSlipstreamPath(legs: readonly SolidlyLeg[]): string {
+  if (!isCl(legs) || legs.some(l => !isSpacing(l.tickSpacing))) throw new Error("SOLIDLY_ROUTE_INVALID");
+  return solidityPacked(["address", ...legs.flatMap(() => ["int24", "address"])], [legs[0].from, ...legs.flatMap(l => [l.tickSpacing, l.to])]);
+}
 const clSpecs = (v: Pick<SolidlyVenueSpec, "slipstream" | "slipstreamMore">): SolidlySlipstreamSpec[] => (v.slipstream ? [v.slipstream, ...(v.slipstreamMore ?? [])] : []);
 const clSpecFor = (v: Pick<SolidlyVenueSpec, "slipstream" | "slipstreamMore">, factory: string) => clSpecs(v).find(c => same(c.factory, factory));
 
@@ -180,9 +192,19 @@ async function proveRoute(v: SolidlyRef, legs: readonly SolidlyLeg[], amountIn: 
   let amountOut: bigint;
   try {
     if (cl) {
-      const s = spec!, leg = legs[0];
-      const raw = await readers.call(v.rpcs, s.quoter, CL_QUOTER.encodeFunctionData("quoteExactInputSingle", [{ tokenIn: leg.from, tokenOut: leg.to, amountIn, tickSpacing: leg.tickSpacing, sqrtPriceLimitX96: 0n }]), block);
-      amountOut = BigInt(CL_QUOTER.decodeFunctionResult("quoteExactInputSingle", raw)[0]);
+      const s = spec!;
+      const single = async (leg: SolidlyLeg, amount: bigint) => BigInt(CL_QUOTER.decodeFunctionResult("quoteExactInputSingle", await readers.call(v.rpcs, s.quoter, CL_QUOTER.encodeFunctionData("quoteExactInputSingle", [{ tokenIn: leg.from, tokenOut: leg.to, amountIn: amount, tickSpacing: leg.tickSpacing, sqrtPriceLimitX96: 0n }]), block))[0]);
+      if (legs.length === 1) amountOut = await single(legs[0], amountIn);
+      else {
+        // The two-hop quote from the quoter's own path walk must equal the legs quoted one after the other, at the same block.
+        const chained = async () => { let amount = amountIn; for (const leg of legs) { amount = await single(leg, amount); if (amount <= 0n) throw new Error(failure); } return amount; };
+        const [whole, parts] = await Promise.all([
+          readers.call(v.rpcs, s.quoter, CL_QUOTER.encodeFunctionData("quoteExactInput", [encodeSlipstreamPath(legs), amountIn]), block).then(raw => BigInt(CL_QUOTER.decodeFunctionResult("quoteExactInput", raw)[0])),
+          chained(),
+        ]);
+        if (whole !== parts) throw new Error("SOLIDLY_IDENTITY_MISMATCH");
+        amountOut = whole;
+      }
     } else {
       let amount = amountIn;
       for (let i = 0; i < legs.length; i++) {
@@ -243,11 +265,33 @@ async function quoteVenue(v: SolidlyVenueSpec, a: string, b: string, amountIn: b
     if (!second) return null;
     return quote([first.legs[0], second.legs[0]], amountIn);
   };
+  // Slipstream, per deployment: every listed tick spacing directly, and two hops through each middle token
+  // (the best spacing of each leg, as the classic search does). The path is quoted whole by that deployment's
+  // own quoter and re-checked leg by leg in proveRoute. A path stays inside one deployment and never mixes
+  // with a classic leg.
   const concentrated = async () => {
     const one = async (c: SolidlySlipstreamSpec) => {
       let spacings: number[] = [];
-      try { spacings = (await clSpacings(c, v, readers, block, ctx)).filter(isSpacing); } catch { spacings = []; }
-      return Promise.all(spacings.slice(0, 12).map(tickSpacing => quote([{ from: a, to: b, stable: false, factory: c.factory, tickSpacing }], amountIn)));
+      try { spacings = (await clSpacings(c, v, readers, block, ctx)).filter(isSpacing).slice(0, 12); } catch { spacings = []; }
+      if (!spacings.length) return [];
+      const leg = (from: string, to: string, tickSpacing: number): SolidlyLeg => ({ from, to, stable: false, factory: c.factory, tickSpacing });
+      const bestClLeg = async (from: string, to: string, amount: bigint) => {
+        const tries = (await Promise.all(spacings.map(ts => quote([leg(from, to, ts)], amount)))).filter((q): q is NonNullable<typeof q> => q !== null);
+        return tries.sort((x, y) => (x.amountOut === y.amountOut ? 0 : x.amountOut > y.amountOut ? -1 : 1))[0] ?? null;
+      };
+      const clTwoHop = async (x: string) => {
+        if (x === a || x === b) return null;
+        const first = await bestClLeg(a, x, amountIn);
+        if (!first) return null;
+        const second = await bestClLeg(x, b, first.amountOut);
+        if (!second) return null;
+        return quote([first.legs[0], second.legs[0]], amountIn);
+      };
+      const [direct, hops] = await Promise.all([
+        Promise.all(spacings.map(ts => quote([leg(a, b, ts)], amountIn))),
+        Promise.all(intermediates.slice(0, MAX_INTERMEDIATES).map(clTwoHop)),
+      ]);
+      return [...direct, ...hops];
     };
     return (await Promise.all(clSpecs(v).map(one))).flat();
   };
@@ -292,6 +336,7 @@ const routeStruct = (l: SolidlyLeg) => ({ from: l.from, to: l.to, stable: l.stab
 
 function encodeSwap(legs: readonly SolidlyLeg[], recipient: string, amountIn: bigint, amountOutMin: bigint, deadline: number): string {
   if (isCl(legs)) {
+    if (legs.length > 1) return CL_ROUTER.encodeFunctionData("exactInput", [{ path: encodeSlipstreamPath(legs), recipient, deadline, amountIn, amountOutMinimum: amountOutMin }]);
     const l = legs[0];
     return CL_ROUTER.encodeFunctionData("exactInputSingle", [{ tokenIn: l.from, tokenOut: l.to, tickSpacing: l.tickSpacing, recipient, deadline, amountIn, amountOutMinimum: amountOutMin, sqrtPriceLimitX96: 0n }]);
   }
@@ -307,7 +352,8 @@ function assertRouteShape(legs: readonly SolidlyLeg[], factory: string, slipstre
   legs.forEach((l, i) => { if (i > 0 && !same(l.from, legs[i - 1].to)) throw bad(); });
   if (!same(path[0], tokenIn) || !same(path[path.length - 1], tokenOut)) throw bad();
   if (legs.some(l => l.tickSpacing !== undefined)) {
-    if (legs.length !== 1 || !isSpacing(legs[0].tickSpacing) || legs[0].stable || !slipstreams.some(c => same(legs[0].factory, c.factory))) throw bad();
+    // All Slipstream, all of one listed deployment: a classic leg beside a Slipstream one has no single router to send it to.
+    if (legs.some(l => !isSpacing(l.tickSpacing) || l.stable || !same(l.factory, legs[0].factory)) || !slipstreams.some(c => same(legs[0].factory, c.factory))) throw bad();
   } else if (legs.some(l => !same(l.factory, factory))) throw bad();
 }
 
@@ -320,6 +366,14 @@ function assertCalldata(plan: SolidlySwapPlan): void {
   const cl = isCl(r.legs);
   const target = cl ? r.slipstream!.swapRouter : r.router;
   if (!same(plan.swap.to, target) || !same(plan.swap.to, plan.approval.spender) || !same(plan.approval.token, r.tokenIn) || plan.approval.amount !== r.amountIn || plan.swap.value !== 0n) throw bad();
+  if (cl && r.legs.length > 1) {
+    const parsed = CL_ROUTER.parseTransaction({ data: plan.swap.data, value: 0n });
+    if (!parsed || parsed.name !== "exactInput") throw bad();
+    const p = parsed.args[0];
+    if (String(p.path).toLowerCase() !== encodeSlipstreamPath(r.legs).toLowerCase() || !same(p.recipient, r.recipient) || BigInt(p.deadline) !== BigInt(plan.deadline)
+      || BigInt(p.amountIn) !== r.amountIn || BigInt(p.amountOutMinimum) !== plan.amountOutMin) throw bad();
+    return;
+  }
   if (cl) {
     const parsed = CL_ROUTER.parseTransaction({ data: plan.swap.data, value: 0n });
     if (!parsed || parsed.name !== "exactInputSingle") throw bad();
