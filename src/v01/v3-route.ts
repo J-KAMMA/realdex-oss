@@ -142,6 +142,12 @@ async function proveV3Path(v: V3Ref, tokens: readonly string[], fees: readonly n
   return { pools: pools.map(p => p.pool), amountOut, gasEstimate };
 }
 
+/** One path of one venue at one amount, proved and quoted at the readers' head block. The cross-venue split asks it again and again (through readers that remember each answer), so only the quoter call is new each time. */
+export async function quoteV3Path(v: V3VenueSpec, tokens: readonly string[], fees: readonly number[], amount: bigint, readers: V2Readers): Promise<PathProof> {
+  await assertChain(v, readers);
+  return proveV3Path(v, tokens, fees, amount, readers, await readers.head(v.rpcs), "V3_POOL_NOT_FOUND");
+}
+
 // ---- Quotes for the unified list ----
 
 export type V3RouteQuote = {
@@ -512,7 +518,23 @@ export type UnifiedPsmRoute = UnifiedRouteBase & { kind: "psm"; quote: PsmRouteQ
 export const unifyPsmQuote = (q: PsmRouteQuote): UnifiedPsmRoute => ({ kind: "psm", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: 1, priceImpactBps: null, best: false, quote: q, planner: { kind: "psm", venueId: q.venueId, leg: { ...q.leg }, path: [...q.path], fees: [...q.fees] } });
 /** One hop through one Uniswap V4 pool (no hook unless the venue lists it); the pool key is carried so the plan builds that exact pool. */
 export type UnifiedV4Route = UnifiedRouteBase & { kind: "v4"; quote: V4RouteQuote; planner: { kind: "v4"; venueId: string; poolId: string; key: V4PoolKey; path: string[]; fees: number[] } };
-export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute | UnifiedV3SplitRoute | UnifiedWoofiRoute | UnifiedDodoRoute | UnifiedPsmRoute | UnifiedV4Route;
+/** A route that can be one leg of a cross-venue split: one pool path on one venue, quotable at any amount. */
+export type XSplitLegRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute | UnifiedWoofiRoute | UnifiedDodoRoute | UnifiedV4Route;
+/**
+ * One trade cut into pool-disjoint routes of different venues (see xsplit.ts). Each leg is a whole route of its own, quoted
+ * on chain at its own final amount, with its own router, approval and amountOutMin; RealDEX has no router contract, so the legs
+ * are separate swaps the user's account sends (one wallet request when the wallet batches). `legs[].amountIn` sums to `amountIn`.
+ * `partialFillPossible` is always true here: when the wallet cannot batch, the legs are separate transactions and a later one
+ * can fail after an earlier one succeeded (each still holds its own minimum, and nothing moves through any contract of ours).
+ */
+export type UnifiedXSplitRoute = UnifiedRouteBase & {
+  kind: "xsplit";
+  quote: { legs: { id: string; kind: XSplitLegRoute["kind"]; label: string; pools: string[]; amountIn: bigint; amountOut: bigint }[]; partialFillPossible: true };
+  planner: { kind: "xsplit"; legs: { route: XSplitLegRoute; amountIn: bigint }[]; partialFillPossible: true };
+};
+export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute | UnifiedV3SplitRoute | UnifiedWoofiRoute | UnifiedDodoRoute | UnifiedPsmRoute | UnifiedV4Route | UnifiedXSplitRoute;
+/** What a search over the listed venues returns: one route per entry. A cross-venue split is built from these afterwards (xsplit.ts) and never comes out of a search. */
+export type SearchedRoute = Exclude<UnifiedRoute, UnifiedXSplitRoute>;
 
 /**
  * One best-first list of V2 and V3 candidates for a token pair on one chain. `planner` says which
@@ -526,7 +548,7 @@ export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute
  * search to the next: when any read fails, the whole search runs once more, and only a venue that
  * fails both times is left out.
  */
-export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = [], dodo?: DodoSearch, psmVenues: readonly PsmVenueSpec[] = [], v4Venues: readonly V4VenueSpec[] = [], v4Named: readonly V4PoolKey[] = []): Promise<UnifiedRoute[]> {
+export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = [], dodo?: DodoSearch, psmVenues: readonly PsmVenueSpec[] = [], v4Venues: readonly V4VenueSpec[] = [], v4Named: readonly V4PoolKey[] = []): Promise<SearchedRoute[]> {
   for (let attempt = 0; ; attempt++) {
     let failed = false;
     const watch = <R>(read: Promise<R>): Promise<R> => read.catch(error => { if (isRpcReadFailure(error)) failed = true; throw error; });
@@ -537,7 +559,7 @@ export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: re
   }
 }
 
-async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[], solidlyVenues: readonly SolidlyVenueSpec[], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = [], dodo?: DodoSearch, psmVenues: readonly PsmVenueSpec[] = [], v4Venues: readonly V4VenueSpec[] = [], v4Named: readonly V4PoolKey[] = []): Promise<UnifiedRoute[]> {
+async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[], solidlyVenues: readonly SolidlyVenueSpec[], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = [], dodo?: DodoSearch, psmVenues: readonly PsmVenueSpec[] = [], v4Venues: readonly V4VenueSpec[] = [], v4Named: readonly V4PoolKey[] = []): Promise<SearchedRoute[]> {
   if (typeof amountIn !== "bigint" || amountIn <= 0n) throw new Error("V3_AMOUNT_INVALID");
   const a = normalize(tokenIn), b = normalize(tokenOut);
   if (a === b) throw new Error("V3_ROUTE_INVALID");
@@ -564,7 +586,7 @@ async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: reado
     v4Here.length ? quoteV4Venues(v4Here, a, b, amountIn, readers, v4Named).catch(() => [] as V4RouteQuote[]) : Promise.resolve([] as V4RouteQuote[]),
   ]);
   const v3 = venueQuotes.flatMap(x => x.routes), v3split = venueQuotes.flatMap(x => (x.split ? [x.split] : []));
-  const routes: UnifiedRoute[] = [
+  const routes: SearchedRoute[] = [
     ...v2.map((q): UnifiedV2Route => ({ kind: "v2", id: q.id, label: q.legs.map(id => label.get(id) ?? id).join(" → "), chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: q.priceImpactBps, best: false, quote: q, planner: { kind: "v2", marketIds: [...q.legs] } })),
     ...v3.map((q): UnifiedV3Route => ({ kind: "v3", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "v3", venueId: q.venueId, path: [...q.path], fees: [...q.fees] } })),
     ...v3split.map((q): UnifiedV3SplitRoute => ({ kind: "v3split", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "v3split", venueId: q.venueId, legs: q.legs.map(l => ({ path: [...l.path], fees: [...l.fees], amountIn: l.amountIn })) } })),

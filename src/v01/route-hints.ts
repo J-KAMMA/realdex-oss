@@ -1,4 +1,4 @@
-import { bestRoute, type UnifiedRoute, type V3VenueSpec } from "./v3-route";
+import { bestRoute, type SearchedRoute, type V3VenueSpec } from "./v3-route";
 import type { V2MarketSpec } from "./uniswap-v2-market";
 import type { V2Readers } from "./v2-route";
 import type { SolidlyVenueSpec } from "./solidly-route";
@@ -222,7 +222,7 @@ function sharedReads(readers: V2Readers): V2Readers {
  * on-chain proof and amounts: the finder's figure only decides whether to look wider. With `parallel` the whole-list
  * search starts at the same time as the narrowed one and is simply left unused when the narrowed answer stands.
  */
-export async function hintedRoute(hints: RouteHintReader, v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], woofiVenues: readonly WoofiVenueSpec[] = [], options: { parallel?: boolean; v4Venues?: readonly V4VenueSpec[] } = {}, dodo?: DodoSearch, psmVenues: readonly PsmVenueSpec[] = []): Promise<UnifiedRoute[]> {
+export async function hintedRoute(hints: RouteHintReader, v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], woofiVenues: readonly WoofiVenueSpec[] = [], options: { parallel?: boolean; v4Venues?: readonly V4VenueSpec[] } = {}, dodo?: DodoSearch, psmVenues: readonly PsmVenueSpec[] = []): Promise<SearchedRoute[]> {
   const v4All = options.v4Venues ?? [];
   let hint: RouteHint | null = null;
   try { hint = await hints({ chainId, tokenIn, tokenOut, amountIn, v2Markets, v3Venues, solidlyVenues, woofiVenues, ...(dodo ? { dodoVenues: dodo.venues } : {}), ...(psmVenues.length ? { psmVenues } : {}), ...(v4All.length ? { v4Venues: v4All } : {}) }); } catch { hint = null; }

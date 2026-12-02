@@ -224,6 +224,12 @@ async function proveRoute(v: SolidlyRef, legs: readonly SolidlyLeg[], amountIn: 
   return { pools: pools.map(p => p.pool), amountOut, feePips: pools.map(p => p.feePips) };
 }
 
+/** One route of one venue at one amount, proved and quoted at the readers' head block (see quoteV3Path). */
+export async function quoteSolidlyRoute(v: SolidlyVenueSpec, legs: readonly SolidlyLeg[], amount: bigint, readers: V2Readers): Promise<RouteProof> {
+  await assertChain(v, readers);
+  return proveRoute(v, legs, amount, readers, await readers.head(v.rpcs), "SOLIDLY_POOL_NOT_FOUND");
+}
+
 // ---- Quotes for the unified list ----
 
 export type SolidlyRouteQuote = {

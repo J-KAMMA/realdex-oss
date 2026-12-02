@@ -222,6 +222,12 @@ async function proveSwap(v: V4Ref, key: V4PoolKey, hookAllowlist: readonly strin
   return { amountOut };
 }
 
+/** One pool of one venue at one amount, proved and quoted at the readers' head block (see quoteV3Path). */
+export async function quoteV4Pool(v: V4VenueSpec, key: V4PoolKey, tokenIn: string, amount: bigint, readers: V2Readers): Promise<{ amountOut: bigint }> {
+  await assertChain(v, readers);
+  return proveSwap(v, key, v.hookAllowlist, normalize(tokenIn), amount, readers, await readers.head(v.rpcs), "V4_POOL_NOT_FOUND");
+}
+
 // ---- Quotes for the unified list ----
 
 export type V4RouteQuote = {
@@ -406,6 +412,8 @@ export async function revalidateV4SwapPlan(plan: V4SwapPlan, readers: V2Readers,
   return { expectedOut: proof.amountOut, block };
 }
 
+/** Permit2.approve(token, spender, amount, expiration) call data: the allowance of one or several V4 legs through the same router. */
+export const v4PermitApproveData = (token: string, spender: string, amount: bigint, expiration: number): string => PERMIT2.encodeFunctionData("approve", [token, spender, amount, expiration]);
 /** The ERC-20 approve call data for allowance 1 (kept here so the encoding sits next to the amount it must equal). */
 export const v4ApprovalData = (spender: string, amount: bigint): string => ERC20.encodeFunctionData("approve", [spender, amount]);
 /** Permit2.allowance(user, token, spender) call data, and its decoding: what the runner reads to see whether allowance 2 already covers a swap. */

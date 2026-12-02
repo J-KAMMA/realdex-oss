@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Interface, formatUnits, parseUnits } from "ethers";
 import type { V2MarketSpec } from "./uniswap-v2-market";
 import { V2_EXECUTION_CHAIN_IDS, buildV2RoutePlan, liveV2Readers, revalidateV2RoutePlan, type V2RoutePlan } from "./v2-route";
-import { bestRoute, buildV3SplitSwapPlan, buildV3SwapPlan, parseV3Venues, revalidateV3SplitSwapPlan, revalidateV3SwapPlan, type UnifiedRoute, type V3SplitSwapPlan, type V3SwapPlan } from "./v3-route";
+import { bestRoute, buildV3SplitSwapPlan, buildV3SwapPlan, parseV3Venues, revalidateV3SplitSwapPlan, revalidateV3SwapPlan, type SearchedRoute, type V3SplitSwapPlan, type V3SwapPlan } from "./v3-route";
 import v3VenuesExample from "./v3-venues.example.json";
 import { buildSolidlySwapPlan, parseSolidlyVenues, revalidateSolidlySwapPlan, type SolidlySwapPlan } from "./solidly-route";
 import solidlyVenuesExample from "./solidly-venues.example.json";
@@ -44,7 +44,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
   const [sellBase, setSellBase] = useState(true);
   const [amount, setAmount] = useState("");
   const [slippage, setSlippage] = useState("0.50");
-  const [quotes, setQuotes] = useState<UnifiedRoute[]>();
+  const [quotes, setQuotes] = useState<SearchedRoute[]>();
   const [venue, setVenue] = useState("");
   const [plan, setPlan] = useState<Plan>();
   const [busy, setBusy] = useState(false);
@@ -58,7 +58,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
   const venues = props.markets.filter(m => m.chainId === market.chainId);
   const symbolOf = (address: string) => { const a = address.toLowerCase(); for (const m of props.markets) { if (m.base.address === a) return m.base.symbol; if (m.quote.address === a) return m.quote.symbol; } return address.slice(0, 6); };
   const venueOf = (id: string) => (venues.find(m => m.id === id)?.label.split(" · ")[1] ?? id).replace(" V2", "");
-  const routeLabel = (q: UnifiedRoute) => q.kind === "v3split" ? (V3_VENUES.find(v => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " 分割 " + q.planner.legs.map(l => Math.round(Number(l.amountIn * 100n / q.amountIn)) + "% " + l.fees.map(f => f / 10000 + "%").join("/")).join(" + ") : q.kind === "v2" ? venueOf(q.planner.marketIds[0]) + " V2" + (q.hops === 2 ? " · " + q.quote.path.map(symbolOf).join("→") : "") : ((q.kind === "solidly" ? SOLIDLY_VENUES : q.kind === "woofi" ? WOOFI_VENUES : V3_VENUES).find((v: { id: string; label: string }) => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " " + q.planner.fees.map(f => f / 10000 + "%").join("/") + (q.hops === 2 ? " · " + q.planner.path.map(symbolOf).join("→") : "");
+  const routeLabel = (q: SearchedRoute) => q.kind === "v3split" ? (V3_VENUES.find(v => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " 分割 " + q.planner.legs.map(l => Math.round(Number(l.amountIn * 100n / q.amountIn)) + "% " + l.fees.map(f => f / 10000 + "%").join("/")).join(" + ") : q.kind === "v2" ? venueOf(q.planner.marketIds[0]) + " V2" + (q.hops === 2 ? " · " + q.quote.path.map(symbolOf).join("→") : "") : ((q.kind === "solidly" ? SOLIDLY_VENUES : q.kind === "woofi" ? WOOFI_VENUES : V3_VENUES).find((v: { id: string; label: string }) => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " " + q.planner.fees.map(f => f / 10000 + "%").join("/") + (q.hops === 2 ? " · " + q.planner.path.map(symbolOf).join("→") : "");
   const reset = () => { setQuotes(undefined); setPlan(undefined); setStatus(""); setError(""); };
   const step = async (work: () => Promise<void>) => {
     if (busy) return; setBusy(true); setError("");

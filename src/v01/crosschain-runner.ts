@@ -18,6 +18,7 @@ import type { DodoVenueSpec } from "./dodo-route";
 import type { PsmVenueSpec } from "./psm-route";
 import { decodeV4PermitAllowance, v4PermitAllowanceCall } from "./v4-route";
 import type { V4VenueSpec } from "./v4-route";
+import type { UnifiedXSplitRoute } from "./v3-route";
 
 // Executes a chosen crosschain candidate step by step and resumes from a saved CrosschainState.
 // The wallet is injected, so the RealDEX screen and the Hub wallet can both drive it. Before every
@@ -32,8 +33,13 @@ export type CrosschainWallet = {
   /** When absent and the wallet is on another chain, the run stops with WALLET_NETWORK_CHANGED (`wantedChainId` attached). */
   switchChain?(chainId: number): Promise<void>;
   send(chainId: number, call: WalletCall): Promise<string>;
-  /** One request for approve + action; used when present. */
-  sendBatch?(chainId: number, calls: WalletCall[]): Promise<string>;
+  /**
+   * One request for approve + action; used when present. It returns the hash of the transaction that carries the last call (the action).
+   * A cross-venue split sends every allowance and every swap in the one request and needs the transaction of each swap: a wallet that
+   * runs them all in one transaction (an atomic EIP-5792 batch) returns that one hash; a wallet that sends them as separate transactions
+   * returns the hash of each swap, in order (as many as the batch had swaps).
+   */
+  sendBatch?(chainId: number, calls: WalletCall[]): Promise<string | string[]>;
 };
 
 export type ReceiptLog = { address: string; topics: readonly string[]; data: string };
@@ -225,6 +231,8 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
       continue;
     }
 
+    if (step.kind === "swap" && candidate.sourceRoute?.kind === "xsplit") { await runSplit(i, candidate.sourceRoute); continue; }
+
     let hash: string | null = step.status === "submitted" ? step.txHash : null;
     if (!hash) {
       // An approval sent by an earlier run must settle before the allowance is read again.
@@ -248,7 +256,8 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
       await save(state);
       if ((needsApproval || needsPermit) && wallet.sendBatch) {
         input.onStatus?.("approve", ctx);
-        hash = await wallet.sendBatch(step.chainId, [...(needsApproval ? [strip(built.approval!)] : []), ...(needsPermit ? [strip(built.permit!)] : []), ...calls.map(strip)]);
+        const sent = await wallet.sendBatch(step.chainId, [...(needsApproval ? [strip(built.approval!)] : []), ...(needsPermit ? [strip(built.permit!)] : []), ...calls.map(strip)]);
+        hash = typeof sent === "string" ? sent : sent[sent.length - 1];
       } else {
         if (needsApproval) {
           input.onStatus?.("approve", ctx);
@@ -279,6 +288,75 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
 
   // ---- per-step helpers (closures over `state`) ----
 
+  /**
+   * A cross-venue split: one swap per leg, each through its own venue's router with its own amountOutMin, after one exact allowance per
+   * router. With a batching wallet everything goes in one request. Otherwise the allowances and then the legs are sent one after the other
+   * and each leg's hash is saved as soon as it is sent, so a run that stops half way resumes with the legs not yet sent (rebuilt fresh),
+   * never sending one twice. A leg that fails after an earlier one succeeded leaves a partial fill: CROSSCHAIN_PARTIAL_FILL says how many
+   * legs went through; the legs that did are final, and nothing here moves funds through a contract of ours.
+   */
+  async function runSplit(i: number, route: UnifiedXSplitRoute): Promise<void> {
+    const step = state.steps[i], n = route.planner.legs.length;
+    const strip = (c: StepCall): WalletCall => ({ to: c.to, data: c.data, value: c.value });
+    let hashes = [...(step.legTxHashes ?? [])];
+    // What an earlier run sent settles first: an allowance, and every leg it sent.
+    if (step.approvalTxHash) await waitReceipt(step.chainId, step.approvalTxHash, i, step.kind);
+    if (step.permitTxHash) await waitReceipt(step.chainId, step.permitTxHash, i, step.kind);
+    if (hashes.length > n) fail("CROSSCHAIN_STATE_INVALID");
+    for (const h of new Set(hashes)) await waitReceipt(step.chainId, h, i, step.kind);
+    if (hashes.length < n) {
+      const built = await buildFor(i);
+      const calls = built.calls, approvals = built.approvals ?? [], permits = built.permits ?? [];
+      if (calls.length !== n - hashes.length || calls.some(c => c.value !== 0n) || approvals.some(a => a.value !== 0n) || permits.some(p => p.value !== 0n || lc(p.to) !== lc(PERMIT2_ADDRESS) || p.amount <= 0n)) fail("CROSSCHAIN_STATE_INVALID");
+      await ensureChain(step.chainId, i, step.kind);
+      const needApprovals: typeof approvals = [], needPermits: typeof permits = [];
+      for (const a of approvals) if (!(await allowanceCovers(step.chainId, a.token, a.spender, a.amount))) needApprovals.push(a);
+      for (const p of permits) if (!(await permitCovers(step.chainId, p.token, p.spender, p.amount, p.expiration))) needPermits.push(p);
+      await save(state);
+      if (hashes.length === 0 && wallet.sendBatch) {
+        input.onStatus?.("approve", { index: i, kind: step.kind, chainId: step.chainId });
+        const sent = await wallet.sendBatch(step.chainId, [...needApprovals.map(strip), ...needPermits.map(strip), ...calls.map(strip)]);
+        const list = typeof sent === "string" ? calls.map(() => sent) : sent;
+        if (list.length !== calls.length) fail("CROSSCHAIN_BATCH_RESULT_INVALID");
+        hashes = list.map(h => h.toLowerCase());
+        await save(advanceCrosschainState(state, i, { status: "submitted", txHash: hashes[hashes.length - 1], legTxHashes: hashes }));
+      } else {
+        for (const a of needApprovals) {
+          input.onStatus?.("approve", { index: i, kind: step.kind, chainId: step.chainId });
+          const h = await wallet.send(step.chainId, strip(a));
+          await save(advanceCrosschainState(state, i, { approvalTxHash: h }));
+          await waitReceipt(step.chainId, h, i, step.kind);
+        }
+        for (const p of needPermits) {
+          input.onStatus?.("approve", { index: i, kind: step.kind, chainId: step.chainId });
+          const h = await wallet.send(step.chainId, strip(p));
+          await save(advanceCrosschainState(state, i, { permitTxHash: h }));
+          await waitReceipt(step.chainId, h, i, step.kind);
+        }
+        const first = hashes.length;
+        for (let k = 0; k < calls.length; k++) {
+          const done = hashes.length;
+          try {
+            input.onStatus?.("send", { index: i, kind: step.kind, chainId: step.chainId });
+            const h = (await wallet.send(step.chainId, strip(calls[k]))).toLowerCase();
+            hashes = [...hashes, h];
+            await save(advanceCrosschainState(state, i, { status: "submitted", txHash: h, legTxHashes: hashes }));
+            await waitReceipt(step.chainId, h, i, step.kind);
+          } catch (cause) {
+            // The first leg failing is an ordinary failure. Once an earlier leg went through, it is a partial fill.
+            if (done > 0 || k > 0 || first > 0) throw Object.assign(new Error("CROSSCHAIN_PARTIAL_FILL"), { cause, sentLegs: hashes.length, totalLegs: n, legTxHashes: hashes });
+            throw cause;
+          }
+        }
+      }
+    }
+    // Every leg is sent: read what each delivered from its own receipt (a batched wallet's one transaction holds them all).
+    let out = 0n;
+    for (const h of new Set(hashes)) { const r = await waitReceipt(step.chainId, h, i, step.kind); out += receivedFromLogs(r.logs, req.tokenOut, req.recipient); }
+    if (out <= 0n) fail("CROSSCHAIN_OUTPUT_UNREADABLE");
+    await save(advanceCrosschainState(state, i, { status: "confirmed", amountIn: req.amountIn, amountOut: out }));
+  }
+
   async function buildFor(i: number): Promise<BuiltStep<unknown>> {
     const step = state.steps[i];
     const nowSeconds = await now();
@@ -304,7 +382,8 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
           if (!first || p !== i - 1) return fail("CROSSCHAIN_STATE_INVALID");
           return buildSwapStep({ ...common, chainId: step.chainId, tokenIn: first.tokenOut, tokenOut: req.tokenOut, amountIn: BigInt(state.steps[p].amountOut ?? fail("CROSSCHAIN_STATE_INVALID")), recipient: req.recipient, route: candidate.sourceRoute ?? undefined });
         }
-        return buildSwapStep({ ...common, chainId: step.chainId, tokenIn: req.tokenIn, tokenOut: req.tokenOut, amountIn: req.amountIn, recipient: req.recipient, route: candidate.sourceRoute ?? undefined });
+        // A split built after an earlier run sent some legs builds only the rest.
+        return buildSwapStep({ ...common, chainId: step.chainId, tokenIn: req.tokenIn, tokenOut: req.tokenOut, amountIn: req.amountIn, recipient: req.recipient, route: candidate.sourceRoute ?? undefined, legsFrom: step.legTxHashes?.length ?? 0 });
       }
       case "source-swap": return buildSourceSwapStep({ ...common, chainId: step.chainId, tokenIn: req.tokenIn, amountIn: req.amountIn, account: req.account, route: candidate.sourceRoute ?? undefined, ...(acr ? { bridgeToken: acr.sourceToken } : {}) });
       case "burn": {
