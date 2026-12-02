@@ -11,7 +11,7 @@ import {
 import type { V2MarketSpec } from "./uniswap-v2-market";
 import { hintedRoute, type RouteHintReader } from "./route-hints";
 import { V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, buildV2RoutePlan, revalidateV2RoutePlan, type V2Readers, type V2RoutePlan } from "./v2-route";
-import { bestRoute, buildV3SwapPlan, revalidateV3SwapPlan, type UnifiedRoute, type V3SwapPlan, type V3VenueSpec } from "./v3-route";
+import { bestRoute, buildV3SplitSwapPlan, buildV3SwapPlan, revalidateV3SplitSwapPlan, revalidateV3SwapPlan, type UnifiedRoute, type V3SplitSwapPlan, type V3SwapPlan, type V3VenueSpec } from "./v3-route";
 
 // "Optimal swap + bridge": plans and steps for moving value from (chain A, token X) to (chain B,
 // token Y) as  [swap X -> USDC on A]  ->  [Circle CCTP V2 burn on A, mint on B]  ->  [swap USDC -> Y
@@ -147,8 +147,11 @@ export function liveGasPriceReader(fetchImpl: typeof fetch = fetch): GasPriceRea
 
 // ---- Helpers ----
 
-const routePoolFeeBps = (route: UnifiedRoute): number => route.kind === "v2" ? route.quote.legQuotes.reduce((s, l) => s + l.feeBps, 0) : route.quote.fees.reduce((s, f) => s + f, 0) / 100;
-const routeGasUnits = (route: UnifiedRoute): bigint => route.kind === "v2" ? (route.hops === 1 ? CROSSCHAIN_GAS_UNITS.v2Swap1 : CROSSCHAIN_GAS_UNITS.v2Swap2) : (route.hops === 1 ? CROSSCHAIN_GAS_UNITS.v3Swap1 : CROSSCHAIN_GAS_UNITS.v3Swap2);
+/** A split route reports the fee of each leg weighted by the share of the trade it carries. */
+const routePoolFeeBps = (route: UnifiedRoute): number => route.kind === "v2" ? route.quote.legQuotes.reduce((s, l) => s + l.feeBps, 0)
+  : route.kind === "v3split" ? Number(route.quote.legs.reduce((s, l) => s + BigInt(l.fees.reduce((x, f) => x + f, 0)) * l.amountIn, 0n) * 1_000n / route.quote.amountIn) / 100_000
+  : route.quote.fees.reduce((s, f) => s + f, 0) / 100;
+const routeGasUnits = (route: UnifiedRoute): bigint => route.kind === "v3split" ? route.quote.legs.reduce((s, l) => s + (l.path.length === 2 ? CROSSCHAIN_GAS_UNITS.v3Swap1 : CROSSCHAIN_GAS_UNITS.v3Swap2), 0n) : route.kind === "v2" ? (route.hops === 1 ? CROSSCHAIN_GAS_UNITS.v2Swap1 : CROSSCHAIN_GAS_UNITS.v2Swap2) : (route.hops === 1 ? CROSSCHAIN_GAS_UNITS.v3Swap1 : CROSSCHAIN_GAS_UNITS.v3Swap2);
 const applySlippage = (amount: bigint, slippageBps: number) => (amount * BigInt(10_000 - slippageBps)) / 10_000n;
 const MILLI = 10_000_000n;
 /** Circle's published fee at this amount without the burn's cap margin: what is expected to be taken. */
@@ -503,7 +506,7 @@ export function practicalCandidates(plan: CrosschainPlan): CrosschainPlan {
 export type StepCall = { to: string; data: string; value: bigint };
 export type StepApproval = StepCall & { token: string; spender: string; amount: bigint };
 export type BuiltStep<P> = { chainId: number; calls: StepCall[]; approval?: StepApproval; expectedOut: bigint; minOut: bigint; plan: P };
-export type SwapStepPlan = { kind: "v2"; plan: V2RoutePlan } | { kind: "v3"; plan: V3SwapPlan } | { kind: "none" };
+export type SwapStepPlan = { kind: "v2"; plan: V2RoutePlan } | { kind: "v3"; plan: V3SwapPlan } | { kind: "v3split"; plan: V3SplitSwapPlan } | { kind: "none" };
 
 export type SwapStepInput = { chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; /** Receives the swap output. */ recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; /** A route from planning to build and re-prove; omitted, the best route is quoted afresh. */ route?: UnifiedRoute };
 
@@ -526,6 +529,15 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
     const plan = await buildV2RoutePlan({ legs: legs as V2MarketSpec[], tokenIn, amountIn, slippageBps, recipient, nowSeconds, readers });
     await revalidateV2RoutePlan(plan, readers);
     return { chainId: plan.chainId, calls: [{ to: plan.swap.to, data: plan.swap.data, value: 0n }], approval: approvalCall(plan.approval.token, plan.approval.spender, plan.approval.amount), expectedOut: plan.expectedOut, minOut: plan.amountOutMin, plan: { kind: "v2", plan } };
+  }
+  if (route.planner.kind === "v3split") {
+    const planner = route.planner;
+    const venue = input.v3Venues.find(v => v.id === planner.venueId && v.chainId === input.chainId);
+    if (!venue) throw new Error("CROSSCHAIN_ROUTE_UNKNOWN");
+    // One approval of the total and one multicall; each leg is re-proved at a fresh block before the call is returned.
+    const plan = await buildV3SplitSwapPlan({ venue, legs: planner.legs, slippageBps, recipient, nowSeconds, readers });
+    await revalidateV3SplitSwapPlan(plan, readers, nowSeconds);
+    return { chainId: plan.chainId, calls: [{ to: plan.swap.to, data: plan.swap.data, value: 0n }], approval: approvalCall(plan.approval.token, plan.approval.spender, plan.approval.amount), expectedOut: plan.expectedOut, minOut: plan.amountOutMin, plan: { kind: "v3split", plan } };
   }
   const { venueId, path, fees } = route.planner;
   const venue = input.v3Venues.find(v => v.id === venueId && v.chainId === input.chainId);

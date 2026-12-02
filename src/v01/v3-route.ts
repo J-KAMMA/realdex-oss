@@ -147,7 +147,88 @@ export type V3RouteQuote = {
   tokenIn: string; tokenOut: string; amountIn: bigint; amountOut: bigint; gasEstimate: bigint; hops: 1 | 2; best: boolean;
 };
 
-async function quoteVenue(v: V3VenueSpec, a: string, b: string, amountIn: bigint, intermediates: readonly string[], readers: V2Readers): Promise<V3RouteQuote[]> {
+/** Split routing inside one venue (see searchSplit): the pools of different legs never overlap. */
+export type V3SplitLeg = { id: string; path: string[]; fees: number[]; pools: string[]; amountIn: bigint; amountOut: bigint; gasEstimate: bigint };
+export type V3SplitRouteQuote = {
+  id: string; venueId: string; label: string; chainId: number;
+  legs: V3SplitLeg[]; tokenIn: string; tokenOut: string; amountIn: bigint; amountOut: bigint; gasEstimate: bigint; hops: 1 | 2; best: boolean;
+};
+
+const SPLIT_CHUNKS = 10n;
+const SPLIT_MAX_LEGS = 3;
+const SPLIT_MAX_QUOTES = 40;
+/** A split is searched only when 10% of the trade gets a price better than the whole trade by more than this (basis points). */
+const SPLIT_TRIGGER_BPS = 5n;
+/** A split is offered only when it returns more than this many basis points over the best single path. */
+const SPLIT_MIN_GAIN_BPS = 1n;
+
+const legKey = (tokens: readonly string[], fees: readonly number[]) => tokens.length === 2 ? String(fees[0]) : `${fees[0]}-${fees[1]}@${tokens[1].slice(2, 8)}`;
+
+type Proven = PathProof & { tokens: string[]; fees: number[] };
+type ProvenQuoter = (tokens: string[], fees: number[], amount: bigint) => Promise<Proven | null>;
+
+/**
+ * Splits `amountIn` over up to three pairwise pool-disjoint paths of one venue: ten equal chunks, each
+ * to the leg whose QuoterV2 marginal output is highest at this block. Runs only when the trade moves
+ * the price of its best path by more than SPLIT_TRIGGER_BPS (so a small trade reads nothing extra),
+ * uses at most SPLIT_MAX_QUOTES quoter calls, and returns a split only if it beats the best single
+ * path by more than SPLIT_MIN_GAIN_BPS. Any failure leaves the single paths as they were.
+ */
+async function searchSplit(v: V3VenueSpec, a: string, b: string, amountIn: bigint, singles: readonly Proven[], quoteAt: ProvenQuoter): Promise<V3SplitRouteQuote | null> {
+  if (singles.length < 2) return null;
+  const chunk = amountIn / SPLIT_CHUNKS;
+  if (chunk <= 0n) return null;
+  const ranked = [...singles].sort((x, y) => (x.amountOut === y.amountOut ? 0 : x.amountOut > y.amountOut ? -1 : 1));
+  const best = ranked[0];
+  const legs: Proven[] = [];
+  const used = new Set<string>();
+  for (const c of ranked) {
+    if (legs.length >= SPLIT_MAX_LEGS) break;
+    if (c.pools.some(p => used.has(p.toLowerCase()))) continue;
+    legs.push(c); c.pools.forEach(p => used.add(p.toLowerCase()));
+  }
+  if (legs.length < 2) return null;
+
+  let calls = 0;
+  const memo = new Map<string, Promise<Proven | null>>();
+  const q = (leg: Proven, amount: bigint) => {
+    const key = `${legKey(leg.tokens, leg.fees)}|${amount}`;
+    let p = memo.get(key);
+    if (!p) { if (++calls > SPLIT_MAX_QUOTES) throw new Error("V3_SPLIT_BUDGET"); p = quoteAt(leg.tokens, leg.fees, amount); memo.set(key, p); }
+    return p;
+  };
+  try {
+    const head = await q(best, chunk);
+    if (!head || best.amountOut * chunk * 10_000n >= head.amountOut * amountIn * (10_000n - SPLIT_TRIGGER_BPS)) return null;
+
+    const alloc = legs.map(() => 0n), outs = legs.map(() => 0n), gas = legs.map(() => 0n), pools = legs.map(l => l.pools);
+    for (let k = 0n; k < SPLIT_CHUNKS; k++) {
+      const size = k === SPLIT_CHUNKS - 1n ? amountIn - chunk * (SPLIT_CHUNKS - 1n) : chunk;
+      const tries = await Promise.all(legs.map(async (leg, i) => { const r = await q(leg, alloc[i] + size); return r ? { i, r } : null; }));
+      let pick: { i: number; r: Proven } | null = null, pickGain = 0n;
+      for (const t of tries) {
+        if (!t) continue;
+        const gain = t.r.amountOut - outs[t.i];
+        if (gain > 0n && (pick === null || gain > pickGain)) { pick = t; pickGain = gain; }
+      }
+      if (!pick) return null;
+      alloc[pick.i] += size; outs[pick.i] = pick.r.amountOut; gas[pick.i] = pick.r.gasEstimate; pools[pick.i] = pick.r.pools;
+    }
+    const total = outs.reduce((s, x) => s + x, 0n);
+    if ((total - best.amountOut) * 10_000n <= best.amountOut * SPLIT_MIN_GAIN_BPS) return null;
+    const chosen = legs.map((leg, i) => ({ leg, i })).filter(({ i }) => alloc[i] > 0n);
+    if (chosen.length < 2) return null;
+    const split: V3SplitLeg[] = chosen.map(({ leg, i }) => ({ id: legKey(leg.tokens, leg.fees), path: [...leg.tokens], fees: [...leg.fees], pools: [...pools[i]], amountIn: alloc[i], amountOut: outs[i], gasEstimate: gas[i] }));
+    split.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+    return {
+      id: `v3split:${v.id}:${split.map(l => l.id).join("+")}`, venueId: v.id, label: v.label, chainId: v.chainId, legs: split, tokenIn: a, tokenOut: b, amountIn,
+      amountOut: split.reduce((s, l) => s + l.amountOut, 0n), gasEstimate: split.reduce((s, l) => s + l.gasEstimate, 0n),
+      hops: split.some(l => l.path.length === 3) ? 2 : 1, best: false,
+    };
+  } catch { return null; }
+}
+
+async function quoteVenue(v: V3VenueSpec, a: string, b: string, amountIn: bigint, intermediates: readonly string[], readers: V2Readers): Promise<{ routes: V3RouteQuote[]; split: V3SplitRouteQuote | null }> {
   await assertChain(v, readers);
   const block = await readers.head(v.rpcs);
   const ctx = newCtx();
@@ -159,10 +240,11 @@ async function quoteVenue(v: V3VenueSpec, a: string, b: string, amountIn: bigint
     return tries.sort((x, y) => (x.amountOut === y.amountOut ? 0 : x.amountOut > y.amountOut ? -1 : 1))[0] ?? null;
   };
   const out: V3RouteQuote[] = [];
-  const push = (q: PathProof & { tokens: string[]; fees: number[] }) => out.push({
-    id: `v3:${v.id}:${q.tokens.length === 2 ? q.fees[0] : `${q.fees[0]}-${q.fees[1]}@${q.tokens[1].slice(2, 8)}`}`, venueId: v.id, label: v.label, chainId: v.chainId,
+  const proven: Proven[] = [];
+  const push = (q: Proven) => { proven.push(q); out.push({
+    id: `v3:${v.id}:${legKey(q.tokens, q.fees)}`, venueId: v.id, label: v.label, chainId: v.chainId,
     path: q.tokens, fees: q.fees, pools: q.pools, tokenIn: a, tokenOut: b, amountIn, amountOut: q.amountOut, gasEstimate: q.gasEstimate, hops: q.tokens.length === 2 ? 1 : 2, best: false,
-  });
+  }); };
   // Two hops: pick each leg's best tier greedily, then let QuoterV2 price the whole path. Each middle
   // token is tried at the same time as the direct routes and the other middle tokens (they share pool
   // reads through ctx); the results are listed in the same order as before.
@@ -180,7 +262,7 @@ async function quoteVenue(v: V3VenueSpec, a: string, b: string, amountIn: bigint
   ]);
   for (const q of direct) if (q) push(q);
   for (const q of hops) if (q) push(q);
-  return out;
+  return { routes: out, split: await searchSplit(v, a, b, amountIn, proven, quote) };
 }
 
 // ---- Plans ----
@@ -200,12 +282,15 @@ function assertExecutionChain(chainId: number): void {
   if (!V2_EXECUTION_CHAIN_IDS.includes(chainId)) throw new Error("V2_EXECUTION_MAINNET_LOCKED");
 }
 
-function encodeSwap(path: readonly string[], fees: readonly number[], recipient: string, amountIn: bigint, amountOutMin: bigint, deadline: number): string {
-  const inner = fees.length === 1
+function encodeInner(path: readonly string[], fees: readonly number[], recipient: string, amountIn: bigint, amountOutMin: bigint): string {
+  return fees.length === 1
     ? ROUTER.encodeFunctionData("exactInputSingle", [{ tokenIn: path[0], tokenOut: path[1], fee: fees[0], recipient, amountIn, amountOutMinimum: amountOutMin, sqrtPriceLimitX96: 0n }])
     : ROUTER.encodeFunctionData("exactInput", [{ path: encodeV3Path(path, fees), recipient, amountIn, amountOutMinimum: amountOutMin }]);
+}
+
+function encodeSwap(path: readonly string[], fees: readonly number[], recipient: string, amountIn: bigint, amountOutMin: bigint, deadline: number): string {
   // SwapRouter02's structs carry no deadline; the multicall wrapper enforces it on chain.
-  return ROUTER.encodeFunctionData("multicall", [deadline, [inner]]);
+  return ROUTER.encodeFunctionData("multicall", [deadline, [encodeInner(path, fees, recipient, amountIn, amountOutMin)]]);
 }
 
 /** Decodes the calldata and requires every field, including the whole path, to equal the plan. */
@@ -286,6 +371,123 @@ export async function revalidateV3SwapPlan(plan: V3SwapPlan, readers: V2Readers,
   return { expectedOut: proof.amountOut, block };
 }
 
+// ---- Split plans: one multicall, one approval ----
+
+export type V3SplitPlanLeg = { path: string[]; fees: number[]; pools: string[]; amountIn: bigint; expectedOut: bigint; amountOutMin: bigint };
+export type V3SplitSwapPlan = {
+  chainId: number;
+  approval: { token: string; spender: string; amount: bigint };
+  swap: { to: string; data: string; value: 0n };
+  /** Sum of the legs' minimums; each leg also carries its own on chain. */
+  amountOutMin: bigint;
+  expectedOut: bigint;
+  deadline: number;
+  quoteFingerprint: string;
+  route: { venueId: string; rpcs: string[]; factory: string; quoterV2: string; swapRouter02: string; pools: string[]; legs: V3SplitPlanLeg[]; tokenIn: string; tokenOut: string; amountIn: bigint; recipient: string; slippageBps: number; block: number };
+};
+
+const sumOf = (values: readonly bigint[]) => values.reduce((s, x) => s + x, 0n);
+
+/** Decodes the multicall and requires every inner call, the amounts, the pools and the deadline to equal the plan. */
+function assertSplitCalldata(plan: V3SplitSwapPlan): void {
+  const r = plan.route, bad = () => new Error("V3_CALLDATA_MISMATCH");
+  if (r.legs.length < 2 || r.legs.length > SPLIT_MAX_LEGS) throw bad();
+  const seen = new Set<string>(), flat: string[] = [];
+  for (const leg of r.legs) {
+    if (leg.path.length < 2 || leg.path.length > 3 || leg.fees.length !== leg.path.length - 1 || leg.pools.length !== leg.fees.length || !leg.fees.every(isFee)) throw bad();
+    if (new Set(leg.path.map(t => t.toLowerCase())).size !== leg.path.length) throw bad();
+    if (!same(leg.path[0], r.tokenIn) || !same(leg.path[leg.path.length - 1], r.tokenOut)) throw bad();
+    if (typeof leg.amountIn !== "bigint" || leg.amountIn <= 0n || leg.amountOutMin <= 0n || leg.expectedOut < leg.amountOutMin) throw bad();
+    for (const p of leg.pools) { const k = p.toLowerCase(); if (seen.has(k)) throw bad(); seen.add(k); flat.push(k); }
+  }
+  if (r.pools.length !== flat.length || r.pools.some((p, i) => p.toLowerCase() !== flat[i])) throw bad();
+  const total = sumOf(r.legs.map(l => l.amountIn));
+  if (total !== r.amountIn || plan.approval.amount !== total || sumOf(r.legs.map(l => l.amountOutMin)) !== plan.amountOutMin || sumOf(r.legs.map(l => l.expectedOut)) !== plan.expectedOut) throw bad();
+  if (!same(plan.swap.to, r.swapRouter02) || !same(plan.swap.to, plan.approval.spender) || !same(plan.approval.token, r.tokenIn) || plan.swap.value !== 0n) throw bad();
+  if (!Number.isSafeInteger(plan.deadline) || plan.deadline <= 0) throw bad();
+  const outer = ROUTER.parseTransaction({ data: plan.swap.data, value: 0n });
+  if (!outer || outer.name !== "multicall" || BigInt(outer.args[0]) !== BigInt(plan.deadline) || outer.args[1].length !== r.legs.length) throw bad();
+  r.legs.forEach((leg, i) => {
+    const inner = ROUTER.parseTransaction({ data: outer.args[1][i], value: 0n });
+    if (!inner) throw bad();
+    const p = inner.args[0];
+    if (leg.fees.length === 1) {
+      if (inner.name !== "exactInputSingle" || !same(p.tokenIn, leg.path[0]) || !same(p.tokenOut, leg.path[1]) || BigInt(p.fee) !== BigInt(leg.fees[0]) || !same(p.recipient, r.recipient)
+        || BigInt(p.amountIn) !== leg.amountIn || BigInt(p.amountOutMinimum) !== leg.amountOutMin || BigInt(p.sqrtPriceLimitX96) !== 0n) throw bad();
+    } else if (inner.name !== "exactInput" || String(p.path).toLowerCase() !== encodeV3Path(leg.path, leg.fees) || !same(p.recipient, r.recipient)
+      || BigInt(p.amountIn) !== leg.amountIn || BigInt(p.amountOutMinimum) !== leg.amountOutMin) throw bad();
+  });
+}
+
+/**
+ * Builds ONE SwapRouter02 `multicall(deadline, [exactInput...])` for two or three pool-disjoint legs of
+ * one venue, with one approval of the total. Each leg is proved at the same block and gets its own
+ * minimum under the single-route slippage rule. Execution stays gated by V2_EXECUTION_CHAIN_IDS.
+ */
+export async function buildV3SplitSwapPlan(input: { venue: V3VenueSpec; legs: readonly { path: readonly string[]; fees: readonly number[]; amountIn: bigint }[]; slippageBps: number; recipient: string; nowSeconds: number; readers: V2Readers }): Promise<V3SplitSwapPlan> {
+  const { venue, slippageBps, nowSeconds, readers } = input;
+  assertExecutionChain(venue.chainId);
+  if (!Number.isInteger(slippageBps) || slippageBps < 0 || slippageBps > V2_MAX_SLIPPAGE_BPS) throw new Error("V3_SLIPPAGE_INVALID");
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) throw new Error("V3_DEADLINE_INVALID");
+  const recipient = normalize(input.recipient);
+  if (recipient === ZERO || BigInt(recipient) < 3n || recipient === venue.swapRouter02.toLowerCase()) throw new Error("V3_ADDRESS_INVALID");
+  if (input.legs.length < 2 || input.legs.length > SPLIT_MAX_LEGS) throw new Error("V3_ROUTE_INVALID");
+  const legs = input.legs.map(l => {
+    if (typeof l.amountIn !== "bigint" || l.amountIn <= 0n) throw new Error("V3_AMOUNT_INVALID");
+    const path = l.path.map(normalize), fees = [...l.fees];
+    if (path.length < 2 || path.length > 3 || fees.length !== path.length - 1 || new Set(path).size !== path.length || !fees.every(f => venue.feeTiers.includes(f))) throw new Error("V3_ROUTE_INVALID");
+    return { path, fees, amountIn: l.amountIn };
+  });
+  const tokenIn = legs[0].path[0], tokenOut = legs[0].path[legs[0].path.length - 1];
+  if (legs.some(l => l.path[0] !== tokenIn || l.path[l.path.length - 1] !== tokenOut)) throw new Error("V3_ROUTE_INVALID");
+  const amountIn = sumOf(legs.map(l => l.amountIn));
+  await assertChain(venue, readers);
+  const block = await readers.head(venue.rpcs);
+  const ctx = newCtx();
+  const proofs = await Promise.all(legs.map(l => proveV3Path(venue, l.path, l.fees, l.amountIn, readers, block, "V3_POOL_NOT_FOUND", ctx)));
+  const planLegs: V3SplitPlanLeg[] = legs.map((l, i) => {
+    const expectedOut = proofs[i].amountOut;
+    const amountOutMin = (expectedOut * BigInt(10_000 - slippageBps)) / 10_000n;
+    if (amountOutMin <= 0n) throw new Error("V3_AMOUNT_INVALID");
+    return { path: l.path, fees: l.fees, pools: proofs[i].pools, amountIn: l.amountIn, expectedOut, amountOutMin };
+  });
+  const allPools = planLegs.flatMap(l => l.pools.map(p => p.toLowerCase()));
+  if (new Set(allPools).size !== allPools.length) throw new Error("V3_ROUTE_INVALID");
+  const deadline = nowSeconds + V2_DEADLINE_SECONDS;
+  const router = venue.swapRouter02.toLowerCase();
+  const data = ROUTER.encodeFunctionData("multicall", [deadline, planLegs.map(l => encodeInner(l.path, l.fees, recipient, l.amountIn, l.amountOutMin))]);
+  const expectedOut = sumOf(planLegs.map(l => l.expectedOut)), amountOutMin = sumOf(planLegs.map(l => l.amountOutMin));
+  const base = {
+    chainId: venue.chainId,
+    approval: { token: tokenIn, spender: router, amount: amountIn },
+    swap: { to: router, data, value: 0n as const },
+    amountOutMin, expectedOut, deadline,
+    route: { venueId: venue.id, rpcs: [...venue.rpcs], factory: venue.factory.toLowerCase(), quoterV2: venue.quoterV2.toLowerCase(), swapRouter02: router, pools: allPools, legs: planLegs, tokenIn, tokenOut, amountIn, recipient, slippageBps, block },
+  };
+  const quoteFingerprint = keccak256(toUtf8Bytes(JSON.stringify(["realdex.v3-split-route-quote.v1", base.chainId, router, base.route.factory, base.route.quoterV2, planLegs.map(l => [l.pools, l.path, l.fees, l.amountIn.toString(), l.amountOutMin.toString(), l.expectedOut.toString()]), amountIn.toString(), amountOutMin.toString(), expectedOut.toString(), deadline, recipient, block])));
+  const plan: V3SplitSwapPlan = { ...base, quoteFingerprint };
+  assertSplitCalldata(plan);
+  return plan;
+}
+
+/**
+ * Re-proves every leg's pools at a fresh agreed block just before signing: V3_IDENTITY_MISMATCH when a
+ * pool changed, V3_QUOTE_BELOW_MINIMUM when a leg now quotes below its own signed minimum.
+ */
+export async function revalidateV3SplitSwapPlan(plan: V3SplitSwapPlan, readers: V2Readers, nowSeconds?: number): Promise<{ expectedOut: bigint; block: number }> {
+  assertExecutionChain(plan.chainId);
+  assertSplitCalldata(plan);
+  if (nowSeconds !== undefined && (!Number.isSafeInteger(nowSeconds) || plan.deadline < nowSeconds || plan.deadline > nowSeconds + V2_DEADLINE_SECONDS)) throw new Error("V3_DEADLINE_INVALID");
+  const r = plan.route;
+  const ref: V3Ref = { chainId: plan.chainId, rpcs: r.rpcs, factory: r.factory, quoterV2: r.quoterV2, swapRouter02: r.swapRouter02 };
+  await assertChain(ref, readers);
+  const block = await readers.head(r.rpcs);
+  const ctx = newCtx();
+  const proofs = await Promise.all(r.legs.map(l => proveV3Path(ref, l.path, l.fees, l.amountIn, readers, block, "V3_IDENTITY_MISMATCH", ctx, l.pools)));
+  if (proofs.some((p, i) => p.amountOut < r.legs[i].amountOutMin)) throw new Error("V3_QUOTE_BELOW_MINIMUM");
+  return { expectedOut: sumOf(proofs.map(p => p.amountOut)), block };
+}
+
 // ---- One list for V2 and V3 ----
 
 export type UnifiedRouteBase = { id: string; label: string; chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; amountOut: bigint; hops: 1 | 2; priceImpactBps: number | null; best: boolean };
@@ -293,7 +495,9 @@ export type UnifiedV2Route = UnifiedRouteBase & { kind: "v2"; quote: V2RouteQuot
 export type UnifiedV3Route = UnifiedRouteBase & { kind: "v3"; quote: V3RouteQuote; planner: { kind: "v3"; venueId: string; path: string[]; fees: number[] } };
 /** `path` and `fees` (millionths per leg) are repeated at the top of the planner so list code written for V3 reads it unchanged. */
 export type UnifiedSolidlyRoute = UnifiedRouteBase & { kind: "solidly"; quote: SolidlyRouteQuote; planner: { kind: "solidly"; venueId: string; routes: SolidlyLeg[]; path: string[]; fees: number[] } };
-export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute;
+/** Several pool-disjoint paths of one V3 venue, sent as one multicall (buildV3SplitSwapPlan); `legs[].amountIn` sums to `amountIn`. */
+export type UnifiedV3SplitRoute = UnifiedRouteBase & { kind: "v3split"; quote: V3SplitRouteQuote; planner: { kind: "v3split"; venueId: string; legs: { path: string[]; fees: number[]; amountIn: bigint }[] } };
+export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute | UnifiedV3SplitRoute;
 
 /**
  * One best-first list of V2 and V3 candidates for a token pair on one chain. `planner` says which
@@ -331,14 +535,16 @@ async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: reado
   const label = new Map(markets.map(m => [m.id, m.label]));
   const readReserves = async (m: V2MarketSpec) => { try { const s = await readV2PairState(m, readers); return { reserveBase: s.reserveBase, reserveQuote: s.reserveQuote }; } catch { return { reserveBase: 0n, reserveQuote: 0n }; } };
   const solidlyHere = solidlyVenues.filter(v => v.chainId === chainId);
-  const [v2, v3, solidly] = await Promise.all([
+  const [v2, venueQuotes, solidly] = await Promise.all([
     markets.length ? bestV2Route(markets, a, b, amountIn, readReserves, chainId) : Promise.resolve([] as V2RouteQuote[]),
-    Promise.all(venues.map(v => quoteVenue(v, a, b, amountIn, intermediates, readers).catch(() => [] as V3RouteQuote[]))).then(x => x.flat()),
+    Promise.all(venues.map(v => quoteVenue(v, a, b, amountIn, intermediates, readers).catch(() => ({ routes: [] as V3RouteQuote[], split: null as V3SplitRouteQuote | null })))),
     solidlyHere.length ? quoteSolidlyVenues(solidlyHere, a, b, amountIn, intermediates, readers).catch(() => [] as SolidlyRouteQuote[]) : Promise.resolve([] as SolidlyRouteQuote[]),
   ]);
+  const v3 = venueQuotes.flatMap(x => x.routes), v3split = venueQuotes.flatMap(x => (x.split ? [x.split] : []));
   const routes: UnifiedRoute[] = [
     ...v2.map((q): UnifiedV2Route => ({ kind: "v2", id: q.id, label: q.legs.map(id => label.get(id) ?? id).join(" → "), chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: q.priceImpactBps, best: false, quote: q, planner: { kind: "v2", marketIds: [...q.legs] } })),
     ...v3.map((q): UnifiedV3Route => ({ kind: "v3", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "v3", venueId: q.venueId, path: [...q.path], fees: [...q.fees] } })),
+    ...v3split.map((q): UnifiedV3SplitRoute => ({ kind: "v3split", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "v3split", venueId: q.venueId, legs: q.legs.map(l => ({ path: [...l.path], fees: [...l.fees], amountIn: l.amountIn })) } })),
     ...solidly.map((q): UnifiedSolidlyRoute => ({ kind: "solidly", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "solidly", venueId: q.venueId, routes: q.legs.map(l => ({ ...l })), path: [...q.path], fees: [...q.fees] } })),
   ];
   routes.sort((x, y) => (x.amountOut === y.amountOut ? 0 : x.amountOut > y.amountOut ? -1 : 1) || x.hops - y.hops || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));

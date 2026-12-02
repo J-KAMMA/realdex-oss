@@ -8,7 +8,7 @@ import { NATIVE_TOKEN, advanceCrosschainState, parseCrosschainState, buildBurnSt
 import marketExample from "./market-list.example.json";
 import { parseMarketList } from "./uniswap-v2-market";
 import type { V2Readers } from "./v2-route";
-import { parseV3Venues } from "./v3-route";
+import { buildV3SplitSwapPlan, parseV3Venues, revalidateV3SplitSwapPlan } from "./v3-route";
 import venuesExample from "./v3-venues.example.json";
 
 // Swap + bridge + swap, end to end, on two local anvil forks of Base and Arbitrum One mainnet:
@@ -346,6 +346,35 @@ describe("swap + CCTP bridge + swap, Base WETH to Arbitrum WETH, on mainnet fork
     expect(got).toBe(BigInt(final.steps[1].amountOut!));
     expect(got).toBe(chosen.expectedOut);
   }, 300_000);
+
+  it("split swap: 1,000,000 USDC -> WETH over two Uniswap V3 tiers on the Base fork is one multicall with one approval and pays at least the sum of the leg minimums", async () => {
+    const recipient = Wallet.createRandom().address;
+    const venue = v3Venues.find(v => v.id === "base-univ3")!;
+    const legs = [{ fee: 500, amountIn: 600_000n * 10n ** 6n }, { fee: 3000, amountIn: 400_000n * 10n ** 6n }];
+    const amountIn = legs.reduce((t, l) => t + l.amountIn, 0n);
+    // Fund the account with USDC: the node's own balance cheat, else the FiatToken balance slot (mapping at slot 9).
+    const hexAmount = "0x" + amountIn.toString(16).padStart(64, "0");
+    try { await base.call("anvil_dealERC20", [account, BASE.usdc, hexAmount]); }
+    catch { await base.call("anvil_setStorageAt", [BASE.usdc, keccak256(AbiCoder.defaultAbiCoder().encode(["address", "uint256"], [account, 9])), hexAmount]); }
+    expect(await wethOf(base, BASE.usdc, account)).toBeGreaterThanOrEqual(amountIn);
+    const nowSeconds = await chainTime(base);
+    const plan = await buildV3SplitSwapPlan({ venue, legs: legs.map(l => ({ path: [BASE.usdc, WETH_BASE], fees: [l.fee], amountIn: l.amountIn })), slippageBps: 50, recipient, nowSeconds, readers });
+    await revalidateV3SplitSwapPlan(plan, readers, nowSeconds);
+    const MULTICALL = new Interface(["function multicall(uint256 deadline, bytes[] data) payable returns (bytes[] results)"]);
+    expect(MULTICALL.decodeFunctionData("multicall", plan.swap.data)[1]).toHaveLength(2);
+    expect(plan.approval.amount).toBe(amountIn);
+    // One approval for the total, then one transaction.
+    const approved = await base.send(account, { to: plan.approval.token, data: ERC20.encodeFunctionData("approve", [plan.approval.spender, plan.approval.amount]), value: 0n });
+    expect(approved.status).toBe("0x1");
+    const swapped = await base.send(account, { to: plan.swap.to, data: plan.swap.data, value: 0n });
+    expect(swapped.status).toBe("0x1");
+    const minimums = plan.route.legs.reduce((t, l) => t + l.amountOutMin, 0n);
+    const got = await wethOf(base, WETH_BASE, recipient);
+    expect(got).toBeGreaterThanOrEqual(minimums);
+    expect(got).toBeGreaterThanOrEqual(plan.amountOutMin);
+    expect(await base.view(BASE.usdc, ERC20.encodeFunctionData("allowance", [account, plan.approval.spender]))).toBe(0n);
+    expect(await wethOf(base, BASE.usdc, account)).toBe(0n);
+  }, 900_000);
 
   it("native ETH in: CCTP route ETH on Base -> WETH on Arbitrum wraps first and delivers to the recipient", async () => {
     const recipient = Wallet.createRandom().address;
