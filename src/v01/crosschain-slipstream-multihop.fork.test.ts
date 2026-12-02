@@ -85,7 +85,8 @@ describe("BRETT -> USDC through the cross-chain planner and runner, Slipstream t
     const route = chosen!.sourceRoute!;
     if (route.planner.kind !== "solidly") throw new Error("kind");
     // The deployment (factory) the planned path lives in names its own SwapRouter; the run must use that one.
-    const deployment = [slipstream, ...(solidlyVenues[0].slipstreamMore ?? [])].find(d => d.factory.toLowerCase() === route.planner.routes[0].factory.toLowerCase())!;
+    const plannedFactory = route.planner.routes[0].factory.toLowerCase();
+    const deployment = [slipstream, ...(solidlyVenues[0].slipstreamMore ?? [])].find(d => d.factory.toLowerCase() === plannedFactory)!;
     const router = deployment.swapRouter;
     const others = plan.candidates.filter(c => !isClHop(c)).map(c => c.expectedOut);
     console.log("SLIPSTREAM-TWOHOP", JSON.stringify({ leads: plan.candidates[0] === chosen, route: route.id, expectedOut: chosen!.expectedOut.toString(), bestOther: others.length ? others.sort((a, b) => (a > b ? -1 : 1))[0].toString() : null }));
