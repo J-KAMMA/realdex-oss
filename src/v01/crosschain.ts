@@ -9,6 +9,7 @@ import {
   type AcrossAsset, type AcrossChain, type AcrossDepositPlan, type AcrossQuote, type AcrossQuoteReader, type AcrossStateRecord,
 } from "./across";
 import type { V2MarketSpec } from "./uniswap-v2-market";
+import { hintedRoute, type RouteHintReader } from "./route-hints";
 import { V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, buildV2RoutePlan, revalidateV2RoutePlan, type V2Readers, type V2RoutePlan } from "./v2-route";
 import { bestRoute, buildV3SwapPlan, revalidateV3SwapPlan, type UnifiedRoute, type V3SwapPlan, type V3VenueSpec } from "./v3-route";
 
@@ -183,6 +184,8 @@ export type PlanCrosschainInput = {
   across?: { quote?: AcrossQuoteReader };
   /** The wallet sends approve + action as one atomic request (EIP-5792), so a step that needs an approval costs one signature, not two. */
   atomicBatch?: boolean;
+  /** Optional outside route hints (see route-hints.ts): they narrow each swap search; amounts are still read on chain. */
+  routeHints?: RouteHintReader;
 };
 
 /**
@@ -210,7 +213,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   const routesOn = (chainId: number, a: string, b: string, amount: bigint): Promise<UnifiedRoute[]> => {
     const key = `${chainId}:${a}:${b}:${amount}`;
     let quote = routeQuotes.get(key);
-    if (!quote) { quote = bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId).catch(() => [] as UnifiedRoute[]); routeQuotes.set(key, quote); }
+    if (!quote) { quote = (input.routeHints ? hintedRoute(input.routeHints, v2Markets, v3Venues, a, b, amount, readers, chainId) : bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId)).catch(() => [] as UnifiedRoute[]); routeQuotes.set(key, quote); }
     return quote;
   };
   const gasWeiOf = async (chainId: number, rpcs: readonly string[]): Promise<bigint | null> => {

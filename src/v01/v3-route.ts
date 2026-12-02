@@ -307,25 +307,25 @@ export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute
  * search to the next: when any read fails, the whole search runs once more, and only a venue that
  * fails both times is left out.
  */
-export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = []): Promise<UnifiedRoute[]> {
+export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], onlyTheseIntermediates = false): Promise<UnifiedRoute[]> {
   for (let attempt = 0; ; attempt++) {
     let failed = false;
     const watch = <R>(read: Promise<R>): Promise<R> => read.catch(error => { if (isRpcReadFailure(error)) failed = true; throw error; });
     const watched: V2Readers = { ...readers, chainId: rpcs => watch(readers.chainId(rpcs)), head: rpcs => watch(readers.head(rpcs)), call: (rpcs, to, data, block) => watch(readers.call(rpcs, to, data, block)) };
-    const routes = await bestRouteOnce(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, watched, chainId, extraIntermediates, solidlyVenues);
+    const routes = await bestRouteOnce(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, watched, chainId, extraIntermediates, solidlyVenues, onlyTheseIntermediates);
     if (!failed) return routes;
     if (attempt >= 1) return routes;
   }
 }
 
-async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[], solidlyVenues: readonly SolidlyVenueSpec[]): Promise<UnifiedRoute[]> {
+async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[], solidlyVenues: readonly SolidlyVenueSpec[], onlyTheseIntermediates = false): Promise<UnifiedRoute[]> {
   if (typeof amountIn !== "bigint" || amountIn <= 0n) throw new Error("V3_AMOUNT_INVALID");
   const a = normalize(tokenIn), b = normalize(tokenOut);
   if (a === b) throw new Error("V3_ROUTE_INVALID");
   const markets = v2Markets.filter(m => m.chainId === chainId);
   const venues = v3Venues.filter(v => v.chainId === chainId);
   const mids = new Set<string>(extraIntermediates.map(normalize));
-  for (const m of markets) { mids.add(m.base.address.toLowerCase()); mids.add(m.quote.address.toLowerCase()); }
+  if (!onlyTheseIntermediates) for (const m of markets) { mids.add(m.base.address.toLowerCase()); mids.add(m.quote.address.toLowerCase()); }
   mids.delete(a); mids.delete(b);
   const intermediates = [...mids];
   const label = new Map(markets.map(m => [m.id, m.label]));

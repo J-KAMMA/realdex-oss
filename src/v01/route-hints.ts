@@ -1,0 +1,100 @@
+import { bestRoute, type UnifiedRoute, type V3VenueSpec } from "./v3-route";
+import type { V2MarketSpec } from "./uniswap-v2-market";
+import type { V2Readers } from "./v2-route";
+import type { SolidlyVenueSpec } from "./solidly-route";
+
+/**
+ * Which listed venues and middle tokens an outside route finder would use for a swap. A hint only
+ * narrows the search: every pool is still proven and every amount read and agreed on two public
+ * hosts, and the outside finder's amounts, calldata and order are never used.
+ */
+export type RouteHint = { v3VenueIds: string[]; v2: boolean; solidlyVenueIds: string[]; intermediates: string[] };
+export type RouteHintQuery = {
+  chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint;
+  v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues: readonly SolidlyVenueSpec[];
+};
+/** Returns null when it has no usable hint; the caller then searches every listed route. */
+export type RouteHintReader = (query: RouteHintQuery) => Promise<RouteHint | null>;
+
+const ADDRESS = /^0x[0-9a-f]{40}$/;
+const norm = (a: string) => a.toLowerCase();
+
+/** KyberSwap's chain names, for the chains it serves. */
+export const KYBER_CHAINS: Readonly<Record<number, string>> = { 1: "ethereum", 10: "optimism", 56: "bsc", 137: "polygon", 8453: "base", 42161: "arbitrum", 43114: "avalanche", 59144: "linea" };
+
+/** KyberSwap's names for the kinds of venue on our lists, matched on the venue or market ID. */
+const V3_SOURCES: [RegExp, string][] = [[/univ3/, "uniswapv3"], [/pancakev3/, "pancake-v3"]];
+const V2_SOURCES: [RegExp, string][] = [[/univ2/, "uniswap"], [/sushiv2/, "sushiswap"], [/baseswap/, "baseswap"], [/quickv2/, "quickswap"], [/pancakev2/, "pancake"], [/joev1/, "traderjoe"], [/pangolin/, "pangolin"]];
+const SOLIDLY_SOURCES: [RegExp, string[]][] = [[/aerodrome/, ["aerodrome", "aerodrome-cl"]], [/velodrome/, ["velodrome-v2", "velodrome-cl"]]];
+const sourceOf = (table: [RegExp, string][], id: string) => table.find(([re]) => re.test(id))?.[1] ?? null;
+
+export const KYBER_HINT_TIMEOUT_MS = 2_500;
+const MAX_HINT_BYTES = 200_000;
+
+/**
+ * Asks KyberSwap's keyless route API which of our listed venues it would route through. It sends
+ * only the chain, the two tokens, the amount and the venue kinds; never an account or a recipient.
+ */
+export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https://aggregator-api.kyberswap.com"): RouteHintReader {
+  return async q => {
+    const slug = KYBER_CHAINS[q.chainId];
+    const a = norm(q.tokenIn), b = norm(q.tokenOut);
+    if (!slug || !ADDRESS.test(a) || !ADDRESS.test(b) || q.amountIn <= 0n) return null;
+    const v3 = q.v3Venues.filter(v => v.chainId === q.chainId);
+    const v2 = q.v2Markets.filter(m => m.chainId === q.chainId);
+    const solidly = q.solidlyVenues.filter(v => v.chainId === q.chainId);
+    const v3Of = new Map<string, string[]>(), solidlyOf = new Map<string, string[]>(), v2Names = new Set<string>();
+    for (const v of v3) { const s = sourceOf(V3_SOURCES, v.id); if (s) v3Of.set(s, [...(v3Of.get(s) ?? []), v.id]); }
+    for (const m of v2) { const s = sourceOf(V2_SOURCES, m.id); if (s) v2Names.add(s); }
+    for (const v of solidly) for (const [re, names] of SOLIDLY_SOURCES) if (re.test(v.id)) for (const s of names) solidlyOf.set(s, [...(solidlyOf.get(s) ?? []), v.id]);
+    const sources = [...v3Of.keys(), ...v2Names, ...solidlyOf.keys()];
+    if (!sources.length) return null;
+    const url = `${base}/${slug}/api/v1/routes?tokenIn=${a}&tokenOut=${b}&amountIn=${q.amountIn.toString()}&includedSources=${sources.join(",")}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), KYBER_HINT_TIMEOUT_MS);
+    let body: unknown;
+    try {
+      const response = await fetchImpl(url, { method: "GET", signal: controller.signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
+      if (!response.ok) return null;
+      const text = await response.text();
+      if (text.length > MAX_HINT_BYTES) return null;
+      body = JSON.parse(text);
+    } catch { return null; } finally { clearTimeout(timer); }
+    const route = (body as { data?: { routeSummary?: { route?: unknown } } } | null)?.data?.routeSummary?.route;
+    if (!Array.isArray(route) || route.length === 0 || route.length > 16) return null;
+    const hint: RouteHint = { v3VenueIds: [], v2: false, solidlyVenueIds: [], intermediates: [] };
+    for (const path of route) {
+      if (!Array.isArray(path) || path.length === 0 || path.length > 4) return null;
+      for (const swap of path as unknown[]) {
+        const s = swap as { exchange?: unknown; tokenIn?: unknown; tokenOut?: unknown };
+        if (typeof s.exchange !== "string" || typeof s.tokenIn !== "string" || typeof s.tokenOut !== "string") return null;
+        const tIn = norm(s.tokenIn), tOut = norm(s.tokenOut);
+        if (!ADDRESS.test(tIn) || !ADDRESS.test(tOut)) return null;
+        for (const t of [tIn, tOut]) if (t !== a && t !== b && !hint.intermediates.includes(t)) hint.intermediates.push(t);
+        if (v3Of.has(s.exchange)) { for (const id of v3Of.get(s.exchange)!) if (!hint.v3VenueIds.includes(id)) hint.v3VenueIds.push(id); }
+        else if (solidlyOf.has(s.exchange)) { for (const id of solidlyOf.get(s.exchange)!) if (!hint.solidlyVenueIds.includes(id)) hint.solidlyVenueIds.push(id); }
+        else if (v2Names.has(s.exchange)) hint.v2 = true;
+        else return null;
+      }
+    }
+    return hint;
+  };
+}
+
+/**
+ * bestRoute, narrowed to the venues and middle tokens a hint names. With no hint, or when the narrowed
+ * search finds nothing, every listed route is searched as before. Every route returned is proven on
+ * chain exactly as bestRoute proves it.
+ */
+export async function hintedRoute(hints: RouteHintReader, v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = []): Promise<UnifiedRoute[]> {
+  let hint: RouteHint | null = null;
+  try { hint = await hints({ chainId, tokenIn, tokenOut, amountIn, v2Markets, v3Venues, solidlyVenues }); } catch { hint = null; }
+  if (hint) {
+    const v3 = v3Venues.filter(v => v.chainId === chainId && hint!.v3VenueIds.includes(v.id));
+    const v2 = hint.v2 ? v2Markets : [];
+    const solidly = solidlyVenues.filter(v => v.chainId === chainId && hint!.solidlyVenueIds.includes(v.id));
+    const routes = await bestRoute(v2, v3, tokenIn, tokenOut, amountIn, readers, chainId, hint.intermediates, solidly, true);
+    if (routes.length) return routes;
+  }
+  return bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, readers, chainId, extraIntermediates, solidlyVenues);
+}

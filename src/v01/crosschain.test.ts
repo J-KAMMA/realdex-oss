@@ -228,6 +228,16 @@ describe("atomicBatch", () => {
   });
 });
 
+describe("routeHints", () => {
+  it("asks for a hint with the chain, tokens and amount only, and a reader with no hint leaves the plan unchanged", async () => {
+    const asked: Record<string, unknown>[] = [];
+    const plain = await planCrosschain(base());
+    const hinted = await planCrosschain(base({ routeHints: async q => { asked.push(q as unknown as Record<string, unknown>); return null; } }));
+    expect(hinted.candidates.map(c => c.id)).toEqual(plain.candidates.map(c => c.id));
+    for (const q of asked) { expect(Object.keys(q).sort()).toEqual(["amountIn", "chainId", "solidlyVenues", "tokenIn", "tokenOut", "v2Markets", "v3Venues"]); }
+  });
+});
+
 describe("practicalCandidates", () => {
   const mk = (id: string, estimatedSeconds: number) => ({ id, estimatedSeconds }) as unknown as CrosschainCandidate;
   const plan = (...c: CrosschainCandidate[]) => ({ request: {}, candidates: c, rejections: [] }) as unknown as CrosschainPlan;
