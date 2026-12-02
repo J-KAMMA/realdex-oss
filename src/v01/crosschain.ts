@@ -658,6 +658,11 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
   }
   if (route.planner.kind === "psm") {
     const planner = route.planner;
+    // The id names venue and direction, but the venue and the leg are compared too: the PSM and pair built are exactly those planned.
+    if (planned && planned.planner.kind === "psm") {
+      const was = planned.planner;
+      if (was.venueId !== planner.venueId || was.leg.from.toLowerCase() !== planner.leg.from.toLowerCase() || was.leg.to.toLowerCase() !== planner.leg.to.toLowerCase()) throw new Error("CROSSCHAIN_ROUTE_CHANGED");
+    }
     const venue = psmVenues.find(v => v.id === planner.venueId && v.chainId === input.chainId);
     if (!venue) throw new Error("CROSSCHAIN_ROUTE_UNKNOWN");
     // Approves exactly what the PSM takes (the USDC, or the DAI/USDS the fee-adjusted buy costs) and re-proves tin/tout, the DAI buffer and the pocket at a fresh agreed block.

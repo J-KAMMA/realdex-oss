@@ -1,6 +1,7 @@
 import { Interface } from "ethers";
 import { describe, expect, it } from "vitest";
-import { newCrosschainState, parseCrosschainState, planCrosschain, type PlanCrosschainInput } from "./crosschain";
+import { buildSwapStep, newCrosschainState, parseCrosschainState, planCrosschain, type PlanCrosschainInput } from "./crosschain";
+import type { UnifiedPsmRoute, UnifiedRoute } from "./v3-route";
 import { parsePsmVenues } from "./psm-route";
 import venuesExample from "./psm-venues.example.json";
 import type { V2MarketSpec } from "./uniswap-v2-market";
@@ -144,6 +145,32 @@ describe("planCrosschain with the PSM", () => {
     const state = newCrosschainState(plan, plan.candidates[0], NOW);
     expect(state.steps.map(s => s.kind)).toEqual(["psm-swap", "swap"]);
     expect(parseCrosschainState(JSON.parse(JSON.stringify(state)))).toEqual(state);
+  });
+});
+
+describe("buildSwapStep builds the planned PSM route as planned, or refuses", () => {
+  const stepInput = (route: UnifiedRoute) => ({ chainId: 1, tokenIn: USDC, tokenOut: DAI, amountIn: 10_000n * E6, recipient: RECIPIENT, nowSeconds: NOW, readers: readers(), v2Markets: [market], v3Venues: [], psmVenues: [venue], route });
+
+  it("builds the planned route", async () => {
+    const plan = await planCrosschain(request({ to: DAI }));
+    const built = await buildSwapStep(stepInput(plan.candidates[0].sourceRoute!));
+    expect(built.plan.kind).toBe("psm");
+    expect(built.expectedOut).toBe(10_000n * E18);
+  });
+
+  it("refuses a planned route whose leg or venue was changed, with CROSSCHAIN_ROUTE_CHANGED", async () => {
+    const plan = await planCrosschain(request({ to: DAI }));
+    const planned = plan.candidates[0].sourceRoute as UnifiedPsmRoute;
+    const wrongLeg = { ...planned, planner: { ...planned.planner, leg: { from: planned.planner.leg.to, to: planned.planner.leg.from } } };
+    await expect(buildSwapStep(stepInput(wrongLeg))).rejects.toThrow("CROSSCHAIN_ROUTE_CHANGED");
+    const wrongVenue = { ...planned, planner: { ...planned.planner, venueId: "other" } };
+    await expect(buildSwapStep(stepInput(wrongVenue))).rejects.toThrow("CROSSCHAIN_ROUTE_CHANGED");
+  });
+
+  it("refuses when the fresh quote no longer lists the planned PSM route (halted direction)", async () => {
+    const plan = await planCrosschain(request({ to: DAI }));
+    const halted = { ...stepInput(plan.candidates[0].sourceRoute!), readers: readers({ tin: MAX }) };
+    await expect(buildSwapStep(halted)).rejects.toThrow(/CROSSCHAIN_ROUTE_CHANGED|CROSSCHAIN_NO_ROUTE/);
   });
 });
 
