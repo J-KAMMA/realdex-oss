@@ -6,14 +6,17 @@ import { bestRoute, buildV3SplitSwapPlan, buildV3SwapPlan, parseV3Venues, revali
 import v3VenuesExample from "./v3-venues.example.json";
 import { buildSolidlySwapPlan, parseSolidlyVenues, revalidateSolidlySwapPlan, type SolidlySwapPlan } from "./solidly-route";
 import solidlyVenuesExample from "./solidly-venues.example.json";
+import { buildWoofiSwapPlan, parseWoofiVenues, revalidateWoofiSwapPlan, type WoofiSwapPlan } from "./woofi-route";
+import woofiVenuesExample from "./woofi-venues.example.json";
 
 const V3_VENUES = parseV3Venues(v3VenuesExample);
 const SOLIDLY_VENUES = parseSolidlyVenues(solidlyVenuesExample);
-type Plan = (V2RoutePlan & { kind: "v2" }) | (V3SwapPlan & { kind: "v3" }) | (V3SplitSwapPlan & { kind: "v3split" }) | (SolidlySwapPlan & { kind: "solidly" });
+const WOOFI_VENUES = parseWoofiVenues(woofiVenuesExample);
+type Plan = (V2RoutePlan & { kind: "v2" }) | (V3SwapPlan & { kind: "v3" }) | (V3SplitSwapPlan & { kind: "v3split" }) | (SolidlySwapPlan & { kind: "solidly" }) | (WoofiSwapPlan & { kind: "woofi" });
 const planPaths = (p: Plan): string[][] => p.kind === "v3split" ? p.route.legs.map(l => l.path) : [p.route.path];
 const planRpcs = (p: Plan) => p.kind === "v2" ? p.route.legs[0].rpcs : p.route.rpcs;
-const planFees = (p: Plan) => p.kind === "v2" ? p.route.legs.map(l => l.feeBps / 100 + "%") : p.kind === "v3" ? p.route.fees.map(f => f / 10000 + "%") : p.kind === "v3split" ? p.route.legs.map(l => l.fees.map(f => f / 10000 + "%").join("/")) : ["Solidly"];
-const revalidate = (p: Plan, readers: ReturnType<typeof liveV2Readers>) => p.kind === "v2" ? revalidateV2RoutePlan(p, readers) : p.kind === "v3" ? revalidateV3SwapPlan(p, readers, Math.floor(Date.now() / 1000)) : p.kind === "v3split" ? revalidateV3SplitSwapPlan(p, readers, Math.floor(Date.now() / 1000)) : revalidateSolidlySwapPlan(p, readers, Math.floor(Date.now() / 1000));
+const planFees = (p: Plan) => p.kind === "v2" ? p.route.legs.map(l => l.feeBps / 100 + "%") : p.kind === "v3" ? p.route.fees.map(f => f / 10000 + "%") : p.kind === "v3split" ? p.route.legs.map(l => l.fees.map(f => f / 10000 + "%").join("/")) : p.kind === "woofi" ? ["WOOFi"] : ["Solidly"];
+const revalidate = (p: Plan, readers: ReturnType<typeof liveV2Readers>) => p.kind === "v2" ? revalidateV2RoutePlan(p, readers) : p.kind === "v3" ? revalidateV3SwapPlan(p, readers, Math.floor(Date.now() / 1000)) : p.kind === "v3split" ? revalidateV3SplitSwapPlan(p, readers, Math.floor(Date.now() / 1000)) : p.kind === "woofi" ? revalidateWoofiSwapPlan(p, readers, Math.floor(Date.now() / 1000)) : revalidateSolidlySwapPlan(p, readers, Math.floor(Date.now() / 1000));
 import { rpc } from "./price-history";
 import { readV2Journal, recordV2Sent, refreshV2Entry, updateV2Journal, type V2JournalEntry } from "./v2-journal";
 
@@ -55,7 +58,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
   const venues = props.markets.filter(m => m.chainId === market.chainId);
   const symbolOf = (address: string) => { const a = address.toLowerCase(); for (const m of props.markets) { if (m.base.address === a) return m.base.symbol; if (m.quote.address === a) return m.quote.symbol; } return address.slice(0, 6); };
   const venueOf = (id: string) => (venues.find(m => m.id === id)?.label.split(" · ")[1] ?? id).replace(" V2", "");
-  const routeLabel = (q: UnifiedRoute) => q.kind === "v3split" ? (V3_VENUES.find(v => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " 分割 " + q.planner.legs.map(l => Math.round(Number(l.amountIn * 100n / q.amountIn)) + "% " + l.fees.map(f => f / 10000 + "%").join("/")).join(" + ") : q.kind === "v2" ? venueOf(q.planner.marketIds[0]) + " V2" + (q.hops === 2 ? " · " + q.quote.path.map(symbolOf).join("→") : "") : ((q.kind === "solidly" ? SOLIDLY_VENUES : V3_VENUES).find(v => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " " + q.planner.fees.map(f => f / 10000 + "%").join("/") + (q.hops === 2 ? " · " + q.planner.path.map(symbolOf).join("→") : "");
+  const routeLabel = (q: UnifiedRoute) => q.kind === "v3split" ? (V3_VENUES.find(v => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " 分割 " + q.planner.legs.map(l => Math.round(Number(l.amountIn * 100n / q.amountIn)) + "% " + l.fees.map(f => f / 10000 + "%").join("/")).join(" + ") : q.kind === "v2" ? venueOf(q.planner.marketIds[0]) + " V2" + (q.hops === 2 ? " · " + q.quote.path.map(symbolOf).join("→") : "") : ((q.kind === "solidly" ? SOLIDLY_VENUES : q.kind === "woofi" ? WOOFI_VENUES : V3_VENUES).find((v: { id: string; label: string }) => v.id === q.planner.venueId)?.label.split(" · ")[0] ?? "V3") + " " + q.planner.fees.map(f => f / 10000 + "%").join("/") + (q.hops === 2 ? " · " + q.planner.path.map(symbolOf).join("→") : "");
   const reset = () => { setQuotes(undefined); setPlan(undefined); setStatus(""); setError(""); };
   const step = async (work: () => Promise<void>) => {
     if (busy) return; setBusy(true); setError("");
@@ -66,7 +69,7 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
     setPlan(undefined);
     const amountIn = parseUnits(amount.trim() || "0", tokenIn.decimals);
     const readers = liveV2Readers();
-    const list = await bestRoute(venues, V3_VENUES, tokenIn.address, tokenOut.address, amountIn, readers, market.chainId, [], SOLIDLY_VENUES);
+    const list = await bestRoute(venues, V3_VENUES, tokenIn.address, tokenOut.address, amountIn, readers, market.chainId, [], SOLIDLY_VENUES, false, WOOFI_VENUES);
     if (!list.length) throw new Error("V2_NO_LIQUIDITY");
     setQuotes(list); setVenue(list.find(q => q.best)?.id ?? list[0].id);
   });
@@ -82,6 +85,11 @@ export function V01VenuePanel(props: { market: V2MarketSpec; markets: readonly V
       const legs = chosen.planner.marketIds.map(id => venues.find(m => m.id === id));
       if (legs.some(l => !l)) throw new Error("V2_ROUTE_INVALID");
       next = { ...(await buildV2RoutePlan({ ...common, legs: legs as V2MarketSpec[], tokenIn: tokenIn.address })), kind: "v2" };
+    } else if (chosen.planner.kind === "woofi") {
+      const planner = chosen.planner;
+      const venue = WOOFI_VENUES.find(v => v.id === planner.venueId);
+      if (!venue) throw new Error("WOOFI_ROUTE_INVALID");
+      next = { ...(await buildWoofiSwapPlan({ ...common, venue, tokenIn: tokenIn.address, tokenOut: tokenOut.address })), kind: "woofi" };
     } else if (chosen.planner.kind === "solidly") {
       const planner = chosen.planner;
       const venue = SOLIDLY_VENUES.find(v => v.id === planner.venueId);

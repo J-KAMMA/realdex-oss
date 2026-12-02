@@ -234,7 +234,7 @@ describe("routeHints", () => {
     const plain = await planCrosschain(base());
     const hinted = await planCrosschain(base({ routeHints: async q => { asked.push(q as unknown as Record<string, unknown>); return null; } }));
     expect(hinted.candidates.map(c => c.id)).toEqual(plain.candidates.map(c => c.id));
-    for (const q of asked) { expect(Object.keys(q).sort()).toEqual(["amountIn", "chainId", "solidlyVenues", "tokenIn", "tokenOut", "v2Markets", "v3Venues"]); }
+    for (const q of asked) { expect(Object.keys(q).sort()).toEqual(["amountIn", "chainId", "solidlyVenues", "tokenIn", "tokenOut", "v2Markets", "v3Venues", "woofiVenues"]); }
   });
 });
 

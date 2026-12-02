@@ -2,6 +2,7 @@ import { Interface, getAddress, keccak256, solidityPacked, toUtf8Bytes } from "e
 import { assertDistinctPublicRpcEndpoints } from "../release/evm-json-rpc-reader";
 import { isRpcReadFailure } from "./price-history";
 import type { V2MarketSpec } from "./uniswap-v2-market";
+import { quoteWoofiVenues, type WoofiRouteQuote, type WoofiVenueSpec } from "./woofi-route";
 import { quoteSolidlyVenues, type SolidlyLeg, type SolidlyRouteQuote, type SolidlyVenueSpec } from "./solidly-route";
 import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, bestV2Route, readV2PairState, type V2Readers, type V2RouteQuote } from "./v2-route";
 
@@ -497,7 +498,9 @@ export type UnifiedV3Route = UnifiedRouteBase & { kind: "v3"; quote: V3RouteQuot
 export type UnifiedSolidlyRoute = UnifiedRouteBase & { kind: "solidly"; quote: SolidlyRouteQuote; planner: { kind: "solidly"; venueId: string; routes: SolidlyLeg[]; path: string[]; fees: number[] } };
 /** Several pool-disjoint paths of one V3 venue, sent as one multicall (buildV3SplitSwapPlan); `legs[].amountIn` sums to `amountIn`. */
 export type UnifiedV3SplitRoute = UnifiedRouteBase & { kind: "v3split"; quote: V3SplitRouteQuote; planner: { kind: "v3split"; venueId: string; legs: { path: string[]; fees: number[]; amountIn: bigint }[] } };
-export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute | UnifiedV3SplitRoute;
+/** One hop through the WOOFi pool; path and fees (millionths) are repeated at the top of the planner like the others. */
+export type UnifiedWoofiRoute = UnifiedRouteBase & { kind: "woofi"; quote: WoofiRouteQuote; planner: { kind: "woofi"; venueId: string; path: string[]; fees: number[] } };
+export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute | UnifiedV3SplitRoute | UnifiedWoofiRoute;
 
 /**
  * One best-first list of V2 and V3 candidates for a token pair on one chain. `planner` says which
@@ -511,18 +514,18 @@ export type UnifiedRoute = UnifiedV2Route | UnifiedV3Route | UnifiedSolidlyRoute
  * search to the next: when any read fails, the whole search runs once more, and only a venue that
  * fails both times is left out.
  */
-export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], onlyTheseIntermediates = false): Promise<UnifiedRoute[]> {
+export async function bestRoute(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = []): Promise<UnifiedRoute[]> {
   for (let attempt = 0; ; attempt++) {
     let failed = false;
     const watch = <R>(read: Promise<R>): Promise<R> => read.catch(error => { if (isRpcReadFailure(error)) failed = true; throw error; });
     const watched: V2Readers = { ...readers, chainId: rpcs => watch(readers.chainId(rpcs)), head: rpcs => watch(readers.head(rpcs)), call: (rpcs, to, data, block) => watch(readers.call(rpcs, to, data, block)) };
-    const routes = await bestRouteOnce(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, watched, chainId, extraIntermediates, solidlyVenues, onlyTheseIntermediates);
+    const routes = await bestRouteOnce(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, watched, chainId, extraIntermediates, solidlyVenues, onlyTheseIntermediates, woofiVenues);
     if (!failed) return routes;
     if (attempt >= 1) return routes;
   }
 }
 
-async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[], solidlyVenues: readonly SolidlyVenueSpec[], onlyTheseIntermediates = false): Promise<UnifiedRoute[]> {
+async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[], solidlyVenues: readonly SolidlyVenueSpec[], onlyTheseIntermediates = false, woofiVenues: readonly WoofiVenueSpec[] = []): Promise<UnifiedRoute[]> {
   if (typeof amountIn !== "bigint" || amountIn <= 0n) throw new Error("V3_AMOUNT_INVALID");
   const a = normalize(tokenIn), b = normalize(tokenOut);
   if (a === b) throw new Error("V3_ROUTE_INVALID");
@@ -535,10 +538,12 @@ async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: reado
   const label = new Map(markets.map(m => [m.id, m.label]));
   const readReserves = async (m: V2MarketSpec) => { try { const s = await readV2PairState(m, readers); return { reserveBase: s.reserveBase, reserveQuote: s.reserveQuote }; } catch { return { reserveBase: 0n, reserveQuote: 0n }; } };
   const solidlyHere = solidlyVenues.filter(v => v.chainId === chainId);
-  const [v2, venueQuotes, solidly] = await Promise.all([
+  const woofiHere = woofiVenues.filter(v => v.chainId === chainId);
+  const [v2, venueQuotes, solidly, woofi] = await Promise.all([
     markets.length ? bestV2Route(markets, a, b, amountIn, readReserves, chainId) : Promise.resolve([] as V2RouteQuote[]),
     Promise.all(venues.map(v => quoteVenue(v, a, b, amountIn, intermediates, readers).catch(() => ({ routes: [] as V3RouteQuote[], split: null as V3SplitRouteQuote | null })))),
     solidlyHere.length ? quoteSolidlyVenues(solidlyHere, a, b, amountIn, intermediates, readers).catch(() => [] as SolidlyRouteQuote[]) : Promise.resolve([] as SolidlyRouteQuote[]),
+    woofiHere.length ? quoteWoofiVenues(woofiHere, a, b, amountIn, readers).catch(() => [] as WoofiRouteQuote[]) : Promise.resolve([] as WoofiRouteQuote[]),
   ]);
   const v3 = venueQuotes.flatMap(x => x.routes), v3split = venueQuotes.flatMap(x => (x.split ? [x.split] : []));
   const routes: UnifiedRoute[] = [
@@ -546,6 +551,7 @@ async function bestRouteOnce(v2Markets: readonly V2MarketSpec[], v3Venues: reado
     ...v3.map((q): UnifiedV3Route => ({ kind: "v3", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "v3", venueId: q.venueId, path: [...q.path], fees: [...q.fees] } })),
     ...v3split.map((q): UnifiedV3SplitRoute => ({ kind: "v3split", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "v3split", venueId: q.venueId, legs: q.legs.map(l => ({ path: [...l.path], fees: [...l.fees], amountIn: l.amountIn })) } })),
     ...solidly.map((q): UnifiedSolidlyRoute => ({ kind: "solidly", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: q.hops, priceImpactBps: null, best: false, quote: q, planner: { kind: "solidly", venueId: q.venueId, routes: q.legs.map(l => ({ ...l })), path: [...q.path], fees: [...q.fees] } })),
+    ...woofi.map((q): UnifiedWoofiRoute => ({ kind: "woofi", id: q.id, label: q.label, chainId: q.chainId, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn, amountOut: q.amountOut, hops: 1, priceImpactBps: null, best: false, quote: q, planner: { kind: "woofi", venueId: q.venueId, path: [...q.path], fees: [...q.fees] } })),
   ];
   routes.sort((x, y) => (x.amountOut === y.amountOut ? 0 : x.amountOut > y.amountOut ? -1 : 1) || x.hops - y.hops || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
   if (routes.length) routes[0].best = true;

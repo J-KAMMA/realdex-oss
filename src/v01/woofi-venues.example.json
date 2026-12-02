@@ -1,0 +1,35 @@
+{
+  "schema": "realdex.woofi-venues.v1",
+  "venues": [
+    {
+      "id": "op-woofi",
+      "label": "WOOFi · Optimism",
+      "kind": "woofi",
+      "chainId": 10,
+      "rpcs": ["https://optimism-rpc.publicnode.com", "https://mainnet.optimism.io", "https://1rpc.io/op"],
+      "pool": "0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4",
+      "router": "0x4c4AF8DBc524681930a27b2F1Af5bcC8062E6fB7",
+      "wooracle": "0xf9b0c8Ee13AE2fC0665764ecbdB417685dEa8081"
+    },
+    {
+      "id": "arb-woofi",
+      "label": "WOOFi · Arbitrum",
+      "kind": "woofi",
+      "chainId": 42161,
+      "rpcs": ["https://arb1.arbitrum.io/rpc", "https://arbitrum.drpc.org", "https://arbitrum-one-rpc.publicnode.com"],
+      "pool": "0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4",
+      "router": "0x4c4AF8DBc524681930a27b2F1Af5bcC8062E6fB7",
+      "wooracle": "0xf9b0c8Ee13AE2fC0665764ecbdB417685dEa8081"
+    },
+    {
+      "id": "base-woofi",
+      "label": "WOOFi · Base",
+      "kind": "woofi",
+      "chainId": 8453,
+      "rpcs": ["https://base-rpc.publicnode.com", "https://base.drpc.org", "https://mainnet.base.org"],
+      "pool": "0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4",
+      "router": "0x4c4AF8DBc524681930a27b2F1Af5bcC8062E6fB7",
+      "wooracle": "0xf9b0c8Ee13AE2fC0665764ecbdB417685dEa8081"
+    }
+  ]
+}
