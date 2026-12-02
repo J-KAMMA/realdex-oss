@@ -201,6 +201,8 @@ export type PlanCrosschainInput = {
   atomicBatch?: boolean;
   /** Optional outside route hints (see route-hints.ts): they narrow each swap search; amounts are still read on chain. */
   routeHints?: RouteHintReader;
+  /** Start the whole-list search together with a hinted one (see hintedRoute). */
+  hintParallel?: boolean;
 };
 
 /**
@@ -236,7 +238,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   const routesOn = (chainId: number, a: string, b: string, amount: bigint): Promise<UnifiedRoute[]> => {
     const key = `${chainId}:${a}:${b}:${amount}`;
     let quote = routeQuotes.get(key);
-    if (!quote) { quote = (input.routeHints ? hintedRoute(input.routeHints, v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, woofiVenues) : bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, false, woofiVenues)).catch(() => [] as UnifiedRoute[]); routeQuotes.set(key, quote); }
+    if (!quote) { quote = (input.routeHints ? hintedRoute(input.routeHints, v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, woofiVenues, { parallel: input.hintParallel }) : bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, false, woofiVenues)).catch(() => [] as UnifiedRoute[]); routeQuotes.set(key, quote); }
     return quote;
   };
   const gasWeiOf = async (chainId: number, rpcs: readonly string[]): Promise<bigint | null> => {

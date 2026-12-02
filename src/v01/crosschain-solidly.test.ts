@@ -1,7 +1,7 @@
 import { Interface } from "ethers";
 import { describe, expect, it } from "vitest";
 import { buildSourceSwapStep, buildSwapStep, planCrosschain, type PlanCrosschainInput } from "./crosschain";
-import { kyberRouteHints, type RouteHintReader } from "./route-hints";
+import { hintedRoute, kyberRouteHints, type RouteHint, type RouteHintReader } from "./route-hints";
 import { buildSolidlySwapPlan, parseSolidlyVenues, type SolidlyVenueSpec } from "./solidly-route";
 import venuesExample from "./solidly-venues.example.json";
 import type { V2Readers } from "./v2-route";
@@ -29,9 +29,9 @@ const CLR = new Interface(["function factory() view returns (address)", "functio
 /** A Slipstream pool of WETH/USDC: `rate` is USDC base units out per 1e18 WETH in. */
 type Cl = { ts: number; rate: bigint; liquidity?: bigint };
 type Fault = { diverge?: boolean; listedSpacings?: number[]; clPoolFactory?: string; chainId?: number };
-const clAddr = (i: number) => "0x" + (0x3000 + i).toString(16).padStart(40, "0");
+const clAddr = (i: number, base = 0x3000) => "0x" + (base + i).toString(16).padStart(40, "0");
 
-function chain(cl: Cl[], fault: Fault = {}): V2Readers {
+function chain(cl: Cl[], fault: Fault = {}, spec: { factory: string; quoter: string; swapRouter: string } = slipstream, addrBase = 0x3000): V2Readers {
   const listed = fault.listedSpacings ?? [1, 50, 100, 200, 2000, 10];
   return {
     chainId: async () => fault.chainId ?? venue.chainId,
@@ -41,15 +41,15 @@ function chain(cl: Cl[], fault: Fault = {}): V2Readers {
       if (fault.diverge) throw new Error("V01_PRICE_RPC_DIVERGENCE");
       if (t === lc(venue.router) && data === ROUTER.encodeFunctionData("defaultFactory")) return "0x" + pad(venue.factory);
       if (t === lc(venue.factory) && data.startsWith(FACTORY.getFunction("getPool")!.selector)) return "0x" + pad("0x" + "0".repeat(40));
-      if (t === lc(slipstream.factory)) {
+      if (t === lc(spec.factory)) {
         if (data === CLF.encodeFunctionData("tickSpacings")) return CLF.encodeFunctionResult("tickSpacings", [listed]).toLowerCase();
         const [, , ts] = CLF.decodeFunctionData("getPool", data);
         const i = cl.findIndex(p => p.ts === Number(ts));
-        return "0x" + pad(i < 0 ? "0x" + "0".repeat(40) : clAddr(i));
+        return "0x" + pad(i < 0 ? "0x" + "0".repeat(40) : clAddr(i, addrBase));
       }
-      if (t === lc(slipstream.swapRouter) && data === CLR.encodeFunctionData("factory")) return "0x" + pad(slipstream.factory);
-      if (t === lc(slipstream.quoter)) {
-        if (data === CLQ.encodeFunctionData("factory")) return "0x" + pad(slipstream.factory);
+      if (t === lc(spec.swapRouter) && data === CLR.encodeFunctionData("factory")) return "0x" + pad(spec.factory);
+      if (t === lc(spec.quoter)) {
+        if (data === CLQ.encodeFunctionData("factory")) return "0x" + pad(spec.factory);
         const q = CLQ.parseTransaction({ data })!.args[0];
         const p = cl.find(x => x.ts === Number(q.tickSpacing));
         if (!p) throw new Error("revert: no cl pool");
@@ -57,13 +57,13 @@ function chain(cl: Cl[], fault: Fault = {}): V2Readers {
         const out = wethIn ? BigInt(q.amountIn) * p.rate / E18 : BigInt(q.amountIn) * E18 / p.rate;
         return CLQ.encodeFunctionResult("quoteExactInputSingle", [out, 0n, 0, 100_000n]).toLowerCase();
       }
-      const ci = cl.findIndex((_, i) => lc(clAddr(i)) === t);
+      const ci = cl.findIndex((_, i) => lc(clAddr(i, addrBase)) === t);
       if (ci >= 0) {
         const p = cl[ci];
         const [lo, hi] = BigInt(WETH) < BigInt(USDC) ? [WETH, USDC] : [USDC, WETH];
         if (data === CLP.encodeFunctionData("token0")) return "0x" + pad(lo);
         if (data === CLP.encodeFunctionData("token1")) return "0x" + pad(hi);
-        if (data === CLP.encodeFunctionData("factory")) return "0x" + pad(fault.clPoolFactory ?? slipstream.factory);
+        if (data === CLP.encodeFunctionData("factory")) return "0x" + pad(fault.clPoolFactory ?? spec.factory);
         if (data === CLP.encodeFunctionData("tickSpacing")) return "0x" + pad(BigInt(p.ts));
         if (data === CLP.encodeFunctionData("liquidity")) return "0x" + pad(p.liquidity ?? 10n ** 12n);
         if (data === CLP.encodeFunctionData("fee")) return "0x" + pad(500n);
@@ -72,6 +72,21 @@ function chain(cl: Cl[], fault: Fault = {}): V2Readers {
     },
   };
 }
+
+/** Two Slipstream deployments of one venue: reads for each go to its own factory, quoter and router. */
+function chains(...readers: V2Readers[]): V2Readers {
+  const first = readers[0];
+  return {
+    chainId: first.chainId, head: first.head,
+    call: async (rpcs, to, data, block) => {
+      let last: unknown;
+      for (const r of readers) { try { return await r.call(rpcs, to, data, block); } catch (e) { last = e; if (!String((e as Error).message).startsWith("V01_PRICE_RPC_FAILED")) throw e; } }
+      throw last;
+    },
+  };
+}
+const NEWER = { factory: "0x" + "e1".repeat(20), quoter: "0x" + "e2".repeat(20), swapRouter: "0x" + "e3".repeat(20) };
+const twoDeployments: SolidlyVenueSpec = { ...venue, slipstream, slipstreamMore: [NEWER] };
 
 const pools = (): Cl[] => [{ ts: 100, rate: 2_990n * 10n ** 6n }, { ts: 200, rate: 2_950n * 10n ** 6n }, { ts: 1, rate: 2_900n * 10n ** 6n }];
 const request = (readers: V2Readers, over: Partial<PlanCrosschainInput> = {}): PlanCrosschainInput => ({
@@ -182,5 +197,70 @@ describe("Kyber source names for Solidly venues", () => {
       expect(hint, name).toMatchObject({ solidlyVenueIds: ["op-velodrome"] });
     }
     for (const name of ["some-prop-amm", "aero-cl", "velodrome-cl-3"]) expect(await kyberRouteHints(answer(name))(query(OP, 10)), name).toBeNull();
+  });
+});
+
+describe("a later Slipstream deployment of the same venue", () => {
+  const readers = () => chains(chain([{ ts: 100, rate: 2_990n * 10n ** 6n }]), chain([{ ts: 50, rate: 3_010n * 10n ** 6n }, { ts: 100, rate: 2_000n * 10n ** 6n }], {}, NEWER, 0x4000));
+  it("is searched with the first one, wins on its own pool, and is built against its own router", async () => {
+    const r = readers();
+    const plan = await planCrosschain(request(r, { solidlyVenues: [twoDeployments] }));
+    expect(plan.candidates.map(c => c.sourceRoute!.id)).toEqual(["solidly:base-aerodrome:cl50#e1e1e1", "solidly:base-aerodrome:cl100", "solidly:base-aerodrome:cl100#e1e1e1"]);
+    expect(plan.candidates[0].expectedOut).toBe(3_010n * 10n ** 6n);
+    const step = await buildSwapStep({ chainId: 8453, tokenIn: WETH, tokenOut: USDC, amountIn: E18, recipient: RECIPIENT, slippageBps: 50, nowSeconds: NOW, readers: r, v2Markets: [], v3Venues: [], solidlyVenues: [twoDeployments], route: plan.candidates[0].sourceRoute! });
+    expect(lc(step.calls[0].to)).toBe(lc(NEWER.swapRouter));
+    expect(lc(step.approval!.spender)).toBe(lc(NEWER.swapRouter));
+    expect(step.approval!.amount).toBe(E18);
+    expect(step.expectedOut).toBe(3_010n * 10n ** 6n);
+    expect(Number(CLR.parseTransaction({ data: step.calls[0].data })!.args[0].tickSpacing)).toBe(50);
+  });
+  it("is left out when its router belongs to another factory, and the first deployment still answers", async () => {
+    const wrong = chain([{ ts: 50, rate: 3_010n * 10n ** 6n }], { clPoolFactory: "0x" + "99".repeat(20) }, NEWER, 0x4000);
+    const plan = await planCrosschain(request(chains(chain([{ ts: 100, rate: 2_990n * 10n ** 6n }]), wrong), { solidlyVenues: [twoDeployments] }));
+    expect(plan.candidates.map(c => c.sourceRoute!.id)).toEqual(["solidly:base-aerodrome:cl100"]);
+  });
+  it("refuses a plan built for a factory that is not one of the venue's", async () => {
+    const leg = { from: WETH, to: USDC, stable: false, factory: "0x" + "77".repeat(20), tickSpacing: 50 };
+    await expect(buildSolidlySwapPlan({ venue: twoDeployments, routes: [leg], amountIn: E18, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers: readers() })).rejects.toThrow("SOLIDLY_ROUTE_INVALID");
+  });
+  it("parses the example list with the later deployments, and refuses slipstreamMore without slipstream or with a repeated address", () => {
+    const base = parseSolidlyVenues(venuesExample).find(v => v.id === "base-aerodrome")!;
+    expect(base.slipstreamMore).toHaveLength(2);
+    const copy = (patch: (v: Record<string, any>) => void) => { const c = JSON.parse(JSON.stringify(venuesExample)); patch(c.venues[0]); return c; };
+    expect(() => parseSolidlyVenues(copy(v => { delete v.slipstream; }))).toThrow("SOLIDLY_VENUES_ENTRY_INVALID");
+    expect(() => parseSolidlyVenues(copy(v => { v.slipstreamMore[0].quoter = v.slipstream.quoter; }))).toThrow("SOLIDLY_VENUES_ENTRY_INVALID");
+    expect(() => parseSolidlyVenues(copy(v => { v.slipstreamMore = []; }))).toThrow("SOLIDLY_VENUES_ENTRY_INVALID");
+  });
+});
+
+describe("hintedRoute widens when the narrowed answer is far behind the finder's figure", () => {
+  const A = venue, B: SolidlyVenueSpec = { ...venue, id: "base-aerodrome-b", slipstream: NEWER, slipstreamMore: undefined };
+  const readers = () => chains(chain([{ ts: 200, rate: 2_000n * 10n ** 6n }]), chain([{ ts: 50, rate: 3_010n * 10n ** 6n }], {}, NEWER, 0x4000));
+  const hintOf = (extra: Partial<RouteHint>): RouteHintReader => async () => ({ v3VenueIds: [], v2: false, solidlyVenueIds: ["base-aerodrome"], intermediates: [], ...extra });
+  const search = (hint: RouteHintReader, parallel = false) => hintedRoute(hint, [], [], WETH, USDC, E18, readers(), 8453, [], [A, B], { parallel });
+  const U = 10n ** 6n;
+  it("keeps the narrowed answer when the finder gives no figure, or one within 5 bps of ours", async () => {
+    expect((await search(hintOf({})))[0].amountOut).toBe(2_000n * U);
+    expect((await search(hintOf({ quotedOut: 2_001n * U })))[0].amountOut).toBe(2_000n * U);
+  });
+  it("searches the whole list when ours is more than 5 bps below the figure, and the answer is still only what was read on chain", async () => {
+    for (const parallel of [false, true]) {
+      const wide = await search(hintOf({ quotedOut: 3_010n * U }), parallel);
+      expect(wide[0].amountOut).toBe(3_010n * U);
+      expect(wide[0].id).toBe("solidly:base-aerodrome-b:cl50");
+      // A figure far above anything on chain changes nothing about what is returned.
+      const inflated = await search(hintOf({ quotedOut: 9_999n * U }), parallel);
+      expect(inflated.map(r => r.amountOut)).toEqual(wide.map(r => r.amountOut));
+      expect(inflated.every(r => r.amountOut < 9_999n * U)).toBe(true);
+    }
+  });
+  it("searches the whole list when the narrowed search finds nothing, with or without a figure", async () => {
+    for (const parallel of [false, true]) expect((await search(hintOf({ solidlyVenueIds: ["no-such-venue"] }), parallel))[0].amountOut).toBe(3_010n * U);
+  });
+  it("reads the finder's figure from the reply, and ignores a damaged one", async () => {
+    const reply = (amountOut: unknown) => (async () => new Response(JSON.stringify({ data: { routeSummary: { amountOut, route: [[{ exchange: "aerodrome-cl", tokenIn: WETH, tokenOut: USDC }]] } } }))) as unknown as typeof fetch;
+    const q = { chainId: 8453, tokenIn: WETH, tokenOut: USDC, amountIn: E18, v2Markets: [], v3Venues: [], solidlyVenues: [A] };
+    expect((await kyberRouteHints(reply("1666000000"))(q))?.quotedOut).toBe(1_666_000_000n);
+    for (const bad of ["abc", "-5", "0", 12, null, "1".repeat(41)]) expect((await kyberRouteHints(reply(bad))(q))?.quotedOut, String(bad)).toBeUndefined();
   });
 });

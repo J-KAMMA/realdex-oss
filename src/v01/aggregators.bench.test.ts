@@ -78,14 +78,14 @@ it.skipIf(process.env.BENCH !== "1")("compares RealDEX with keyless aggregators"
     const dOut = await decimalsOf(t.chainId, t.tokenOut).catch(() => 18);
     const take = async (name: string, f: () => Promise<bigint>) => { const t0 = Date.now(); try { row[name] = (await f()).toString(); } catch (err) { row[name] = "ERR " + String((err as Error).message).slice(0, 40); } row[name + "Ms"] = Date.now() - t0; };
     await take("realdexCross", async () => {
-      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, ...(process.env.BENCH_NO_SOLIDLY === "1" ? {} : { solidlyVenues: SOLIDLY }), woofiVenues: WOOFI, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints });
+      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, ...(process.env.BENCH_NO_SOLIDLY === "1" ? {} : { solidlyVenues: SOLIDLY }), woofiVenues: WOOFI, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints, hintParallel: process.env.BENCH_HINT === "parallel" });
       const best = plan.candidates.map((c) => c.expectedOut).sort((a, b) => (a > b ? -1 : 1))[0];
       if (best === undefined) throw new Error(plan.rejections[0]?.code ?? "none");
       return best;
     });
     await take("realdexSwap", async () => {
       const tin = t.tokenIn === N ? W[t.chainId] : t.tokenIn;
-      const routes = await hintedRoute(hints, MARKETS, V3, tin, t.tokenOut, t.amountIn, liveV2Readers(), t.chainId, [], SOLIDLY, WOOFI);
+      const routes = await hintedRoute(hints, MARKETS, V3, tin, t.tokenOut, t.amountIn, liveV2Readers(), t.chainId, [], SOLIDLY, WOOFI, { parallel: process.env.BENCH_HINT === "parallel" });
       if (!routes.length) throw new Error("none");
       return routes[0].amountOut;
     });

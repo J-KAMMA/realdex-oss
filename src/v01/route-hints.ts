@@ -9,7 +9,17 @@ import type { WoofiVenueSpec } from "./woofi-route";
  * narrows the search: every pool is still proven and every amount read and agreed on two public
  * hosts, and the outside finder's amounts, calldata and order are never used.
  */
-export type RouteHint = { v3VenueIds: string[]; v2: boolean; solidlyVenueIds: string[]; intermediates: string[]; /** WOOFi venues the outside finder routed through; omitted when it named none. */ woofiVenueIds?: string[] };
+export type RouteHint = {
+  v3VenueIds: string[]; v2: boolean; solidlyVenueIds: string[]; intermediates: string[];
+  /**
+   * What the outside finder says the trade pays over the venue kinds we sent. It is only a trigger: when our own
+   * narrowed result is more than WIDEN_BELOW_HINT_BPS below it, the whole list is searched too. It is never an
+   * answer, never ranked, never shown, and never lowers or raises any amount we read ourselves.
+   */
+  quotedOut?: bigint;
+  /** WOOFi venues the outside finder routed through; omitted when it named none. */
+  woofiVenueIds?: string[];
+};
 export type RouteHintQuery = {
   chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint;
   v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues: readonly SolidlyVenueSpec[]; woofiVenues?: readonly WoofiVenueSpec[];
@@ -42,6 +52,8 @@ const WOOFI_SOURCE = "woofi-v3";
 const sourceOf = (table: [RegExp, string][], id: string) => table.find(([re]) => re.test(id))?.[1] ?? null;
 
 export const KYBER_HINT_TIMEOUT_MS = 2_500;
+/** A narrowed search that lands further than this below the finder's own figure is repeated over every listed route. */
+export const WIDEN_BELOW_HINT_BPS = 5n;
 const MAX_HINT_BYTES = 200_000;
 
 /**
@@ -74,9 +86,11 @@ export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https:/
       if (text.length > MAX_HINT_BYTES) return null;
       body = JSON.parse(text);
     } catch { return null; } finally { clearTimeout(timer); }
-    const route = (body as { data?: { routeSummary?: { route?: unknown } } } | null)?.data?.routeSummary?.route;
+    const summary = (body as { data?: { routeSummary?: { route?: unknown; amountOut?: unknown } } } | null)?.data?.routeSummary;
+    const route = summary?.route;
     if (!Array.isArray(route) || route.length === 0 || route.length > 16) return null;
     const hint: RouteHint = { v3VenueIds: [], v2: false, solidlyVenueIds: [], intermediates: [] };
+    if (typeof summary?.amountOut === "string" && /^[0-9]{1,40}$/.test(summary.amountOut) && BigInt(summary.amountOut) > 0n) hint.quotedOut = BigInt(summary.amountOut);
     for (const path of route) {
       if (!Array.isArray(path) || path.length === 0 || path.length > 4) return null;
       for (const swap of path as unknown[]) {
@@ -97,20 +111,26 @@ export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https:/
 }
 
 /**
- * bestRoute, narrowed to the venues and middle tokens a hint names. With no hint, or when the narrowed
- * search finds nothing, every listed route is searched as before. Every route returned is proven on
- * chain exactly as bestRoute proves it.
+ * bestRoute, narrowed to the venues and middle tokens a hint names. The whole list is searched as before when there
+ * is no hint, when the narrowed search finds nothing, and when the narrowed best is more than WIDEN_BELOW_HINT_BPS
+ * below the finder's own figure (a hint that named venues we cannot fully reach). The result is always our own
+ * on-chain proof and amounts: the finder's figure only decides whether to look wider. With `parallel` the whole-list
+ * search starts at the same time as the narrowed one and is simply left unused when the narrowed answer stands.
  */
-export async function hintedRoute(hints: RouteHintReader, v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], woofiVenues: readonly WoofiVenueSpec[] = []): Promise<UnifiedRoute[]> {
+export async function hintedRoute(hints: RouteHintReader, v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], woofiVenues: readonly WoofiVenueSpec[] = [], options: { parallel?: boolean } = {}): Promise<UnifiedRoute[]> {
   let hint: RouteHint | null = null;
   try { hint = await hints({ chainId, tokenIn, tokenOut, amountIn, v2Markets, v3Venues, solidlyVenues, woofiVenues }); } catch { hint = null; }
-  if (hint) {
-    const v3 = v3Venues.filter(v => v.chainId === chainId && hint!.v3VenueIds.includes(v.id));
-    const v2 = hint.v2 ? v2Markets : [];
-    const solidly = solidlyVenues.filter(v => v.chainId === chainId && hint!.solidlyVenueIds.includes(v.id));
-    const woofi = woofiVenues.filter(v => v.chainId === chainId && (hint!.woofiVenueIds ?? []).includes(v.id));
-    const routes = await bestRoute(v2, v3, tokenIn, tokenOut, amountIn, readers, chainId, hint.intermediates, solidly, true, woofi);
-    if (routes.length) return routes;
-  }
-  return bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, readers, chainId, extraIntermediates, solidlyVenues, false, woofiVenues);
+  const whole = () => bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, readers, chainId, extraIntermediates, solidlyVenues, false, woofiVenues);
+  if (!hint) return whole();
+  const v3 = v3Venues.filter(v => v.chainId === chainId && hint!.v3VenueIds.includes(v.id));
+  const v2 = hint.v2 ? v2Markets : [];
+  const solidly = solidlyVenues.filter(v => v.chainId === chainId && hint!.solidlyVenueIds.includes(v.id));
+  const woofi = woofiVenues.filter(v => v.chainId === chainId && (hint!.woofiVenueIds ?? []).includes(v.id));
+  const speculative = options.parallel ? whole() : null;
+  speculative?.catch(() => undefined);
+  const narrowed = await bestRoute(v2, v3, tokenIn, tokenOut, amountIn, readers, chainId, hint.intermediates, solidly, true, woofi);
+  const behind = hint.quotedOut !== undefined && narrowed.length > 0 && narrowed[0].amountOut * 10_000n < hint.quotedOut * (10_000n - WIDEN_BELOW_HINT_BPS);
+  if (narrowed.length && !behind) return narrowed;
+  const all = await (speculative ?? whole());
+  return all.length ? all : narrowed;
 }

@@ -12,13 +12,14 @@ import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, type 
 export const SOLIDLY_VENUES_SCHEMA = "realdex.solidly-venues.v1";
 const MAX_VENUES = 30;
 const MAX_INTERMEDIATES = 4;
+const MAX_SLIPSTREAMS = 4;
 const MAX_TICK_SPACING = 8_388_607;
 const ZERO = "0x0000000000000000000000000000000000000000";
 const VENUE_KEYS = ["id", "label", "kind", "chainId", "rpcs", "factory", "router"] as const;
 const SLIPSTREAM_KEYS = ["factory", "quoter", "swapRouter"] as const;
 
 export type SolidlySlipstreamSpec = { factory: string; quoter: string; swapRouter: string };
-export type SolidlyVenueSpec = { id: string; label: string; kind: "solidly"; chainId: number; rpcs: string[]; factory: string; router: string; slipstream?: SolidlySlipstreamSpec };
+export type SolidlyVenueSpec = { id: string; label: string; kind: "solidly"; chainId: number; rpcs: string[]; factory: string; router: string; slipstream?: SolidlySlipstreamSpec; /** Later Slipstream deployments of the same venue (new factory, quoter and router); each route names its own factory. */ slipstreamMore?: SolidlySlipstreamSpec[] };
 
 const address = (value: unknown) => { try { if (typeof value !== "string" || !/^0x[0-9a-f]{40}$/i.test(value)) throw 0; return getAddress(value.toLowerCase()).toLowerCase(); } catch { throw new Error("SOLIDLY_VENUES_ADDRESS_INVALID"); } };
 
@@ -34,7 +35,7 @@ export function parseSolidlyVenues(input: unknown): SolidlyVenueSpec[] {
   const list = exact(input, ["schema", "venues"], [], "SOLIDLY_VENUES_INVALID");
   if (list.schema !== SOLIDLY_VENUES_SCHEMA || !Array.isArray(list.venues) || list.venues.length < 1 || list.venues.length > MAX_VENUES) throw new Error("SOLIDLY_VENUES_INVALID");
   const venues = list.venues.map((value): SolidlyVenueSpec => {
-    const item = exact(value, VENUE_KEYS, ["slipstream"], "SOLIDLY_VENUES_ENTRY_INVALID");
+    const item = exact(value, VENUE_KEYS, ["slipstream", "slipstreamMore"], "SOLIDLY_VENUES_ENTRY_INVALID");
     if (item.kind !== "solidly") throw new Error("SOLIDLY_VENUES_KIND_UNSUPPORTED");
     if (typeof item.id !== "string" || !/^[a-z0-9-]{1,48}$/.test(item.id) || typeof item.label !== "string" || item.label.length < 1 || item.label.length > 60) throw new Error("SOLIDLY_VENUES_ENTRY_INVALID");
     if (!Number.isSafeInteger(item.chainId) || (item.chainId as number) <= 0) throw new Error("SOLIDLY_VENUES_ENTRY_INVALID");
@@ -42,14 +43,20 @@ export function parseSolidlyVenues(input: unknown): SolidlyVenueSpec[] {
     const rpcs = assertDistinctPublicRpcEndpoints(item.rpcs as string[]);
     const factory = address(item.factory), router = address(item.router);
     const addresses = [factory, router];
-    let slipstream: SolidlySlipstreamSpec | undefined;
-    if ("slipstream" in item) {
-      const s = exact(item.slipstream, SLIPSTREAM_KEYS, [], "SOLIDLY_VENUES_ENTRY_INVALID");
-      slipstream = { factory: address(s.factory), quoter: address(s.quoter), swapRouter: address(s.swapRouter) };
-      addresses.push(slipstream.factory, slipstream.quoter, slipstream.swapRouter);
+    const cl = (value: unknown): SolidlySlipstreamSpec => {
+      const s = exact(value, SLIPSTREAM_KEYS, [], "SOLIDLY_VENUES_ENTRY_INVALID");
+      const spec = { factory: address(s.factory), quoter: address(s.quoter), swapRouter: address(s.swapRouter) };
+      addresses.push(spec.factory, spec.quoter, spec.swapRouter);
+      return spec;
+    };
+    let slipstream: SolidlySlipstreamSpec | undefined, slipstreamMore: SolidlySlipstreamSpec[] | undefined;
+    if ("slipstream" in item) slipstream = cl(item.slipstream);
+    if ("slipstreamMore" in item) {
+      if (!slipstream || !Array.isArray(item.slipstreamMore) || item.slipstreamMore.length < 1 || item.slipstreamMore.length > MAX_SLIPSTREAMS) throw new Error("SOLIDLY_VENUES_ENTRY_INVALID");
+      slipstreamMore = item.slipstreamMore.map(cl);
     }
     if (new Set(addresses).size !== addresses.length) throw new Error("SOLIDLY_VENUES_ENTRY_INVALID");
-    return { id: item.id, label: item.label, kind: "solidly", chainId: item.chainId as number, rpcs, factory, router, ...(slipstream ? { slipstream } : {}) };
+    return { id: item.id, label: item.label, kind: "solidly", chainId: item.chainId as number, rpcs, factory, router, ...(slipstream ? { slipstream } : {}), ...(slipstreamMore ? { slipstreamMore } : {}) };
   });
   if (new Set(venues.map(v => v.id)).size !== venues.length) throw new Error("SOLIDLY_VENUES_ENTRY_INVALID");
   return venues;
@@ -87,11 +94,13 @@ const isSpacing = (n: unknown): n is number => Number.isInteger(n) && (n as numb
 /** One hop. A classic leg is a Router `Route`; a leg with `tickSpacing` is a Slipstream pool (single hop only, `stable` false). */
 export type SolidlyLeg = { from: string; to: string; stable: boolean; factory: string; tickSpacing?: number };
 
-type SolidlyRef = Pick<SolidlyVenueSpec, "chainId" | "rpcs" | "factory" | "router" | "slipstream">;
+type SolidlyRef = Pick<SolidlyVenueSpec, "chainId" | "rpcs" | "factory" | "router" | "slipstream" | "slipstreamMore">;
 type PoolRead = { pool: string; feePips: number };
 type Ctx = { pools: Map<string, Promise<PoolRead>>; linkage: Map<string, Promise<void>> };
 const newCtx = (): Ctx => ({ pools: new Map(), linkage: new Map() });
 const isCl = (legs: readonly SolidlyLeg[]) => legs.length === 1 && legs[0].tickSpacing !== undefined;
+const clSpecs = (v: Pick<SolidlyVenueSpec, "slipstream" | "slipstreamMore">): SolidlySlipstreamSpec[] => (v.slipstream ? [v.slipstream, ...(v.slipstreamMore ?? [])] : []);
+const clSpecFor = (v: Pick<SolidlyVenueSpec, "slipstream" | "slipstreamMore">, factory: string) => clSpecs(v).find(c => same(c.factory, factory));
 
 async function assertChain(v: SolidlyRef, readers: V2Readers): Promise<void> {
   if (await readers.chainId(v.rpcs) !== v.chainId) throw new Error("SOLIDLY_CHAIN_MISMATCH");
@@ -104,9 +113,7 @@ async function assertClassicLinkage(v: SolidlyRef, readers: V2Readers, block: nu
 }
 
 /** The CL SwapRouter and the quoter must both belong to the listed CL factory. */
-async function assertClLinkage(v: SolidlyRef, readers: V2Readers, block: number): Promise<void> {
-  const s = v.slipstream;
-  if (!s) throw new Error("SOLIDLY_ROUTE_INVALID");
+async function assertClLinkage(v: SolidlyRef, s: SolidlySlipstreamSpec, readers: V2Readers, block: number): Promise<void> {
   const [router, quoter] = await Promise.all([s.swapRouter, s.quoter].map(to => readers.call(v.rpcs, to, CL_ROUTER.encodeFunctionData("factory"), block)));
   if (wordAddress(router) !== s.factory.toLowerCase() || wordAddress(quoter) !== s.factory.toLowerCase()) throw new Error("SOLIDLY_IDENTITY_MISMATCH");
 }
@@ -129,9 +136,7 @@ async function readClassicPool(v: SolidlyRef, a: string, b: string, stable: bool
 }
 
 /** Proves the Slipstream factory maps (a, b, tickSpacing) to a live pool of exactly these tokens and spacing. */
-async function readClPool(v: SolidlyRef, a: string, b: string, tickSpacing: number, readers: V2Readers, block: number, failure: string): Promise<PoolRead> {
-  const s = v.slipstream;
-  if (!s) throw new Error("SOLIDLY_ROUTE_INVALID");
+async function readClPool(v: SolidlyRef, s: SolidlySlipstreamSpec, a: string, b: string, tickSpacing: number, readers: V2Readers, block: number, failure: string): Promise<PoolRead> {
   const call = (to: string, data: string) => readers.call(v.rpcs, to, data, block);
   let listedSpacings: number[];
   try { listedSpacings = (CL_FACTORY.decodeFunctionResult("tickSpacings", await call(s.factory, CL_FACTORY.encodeFunctionData("tickSpacings")))[0] as bigint[]).map(Number); } catch { throw new Error("SOLIDLY_IDENTITY_MISMATCH"); }
@@ -152,13 +157,15 @@ type RouteProof = { pools: string[]; amountOut: bigint; feePips: number[] };
 /** Reads every pool of the route and quotes it, all at one block on every host. Classic routes are priced by each pool's own getAmountOut and cross-checked against the Router's getAmountsOut. */
 async function proveRoute(v: SolidlyRef, legs: readonly SolidlyLeg[], amountIn: bigint, readers: V2Readers, block: number, failure: string, ctx: Ctx = newCtx(), expectedPools?: readonly string[]): Promise<RouteProof> {
   const cl = isCl(legs);
-  const lk = `${v.chainId}|${v.factory}|${v.router}|${cl ? v.slipstream?.swapRouter + "|" + v.slipstream?.quoter : "classic"}|${block}`;
+  const spec = cl ? clSpecFor(v, legs[0].factory) : undefined;
+  if (cl && !spec) throw new Error("SOLIDLY_ROUTE_INVALID");
+  const lk = `${v.chainId}|${v.factory}|${v.router}|${spec ? spec.swapRouter + "|" + spec.quoter : "classic"}|${block}`;
   let linked = ctx.linkage.get(lk);
-  if (!linked) { linked = cl ? assertClLinkage(v, readers, block) : assertClassicLinkage(v, readers, block); ctx.linkage.set(lk, linked); }
+  if (!linked) { linked = spec ? assertClLinkage(v, spec, readers, block) : assertClassicLinkage(v, readers, block); ctx.linkage.set(lk, linked); }
   const reads = legs.map(leg => {
-    const key = `${v.chainId}|${cl ? v.slipstream?.factory : v.factory}|${leg.from}|${leg.to}|${cl ? "t" + leg.tickSpacing : leg.stable ? "s" : "v"}|${block}`;
+    const key = `${v.chainId}|${spec ? spec.factory : v.factory}|${leg.from}|${leg.to}|${cl ? "t" + leg.tickSpacing : leg.stable ? "s" : "v"}|${block}`;
     let p = ctx.pools.get(key);
-    if (!p) { p = cl ? readClPool(v, leg.from, leg.to, leg.tickSpacing as number, readers, block, failure) : readClassicPool(v, leg.from, leg.to, leg.stable, readers, block, failure); ctx.pools.set(key, p); }
+    if (!p) { p = spec ? readClPool(v, spec, leg.from, leg.to, leg.tickSpacing as number, readers, block, failure) : readClassicPool(v, leg.from, leg.to, leg.stable, readers, block, failure); ctx.pools.set(key, p); }
     return p;
   });
   const [, ...pools] = await Promise.all([linked, ...reads]);
@@ -166,7 +173,7 @@ async function proveRoute(v: SolidlyRef, legs: readonly SolidlyLeg[], amountIn: 
   let amountOut: bigint;
   try {
     if (cl) {
-      const s = v.slipstream!, leg = legs[0];
+      const s = spec!, leg = legs[0];
       const raw = await readers.call(v.rpcs, s.quoter, CL_QUOTER.encodeFunctionData("quoteExactInputSingle", [{ tokenIn: leg.from, tokenOut: leg.to, amountIn, tickSpacing: leg.tickSpacing, sqrtPriceLimitX96: 0n }]), block);
       amountOut = BigInt(CL_QUOTER.decodeFunctionResult("quoteExactInputSingle", raw)[0]);
     } else {
@@ -215,7 +222,8 @@ async function quoteVenue(v: SolidlyVenueSpec, a: string, b: string, amountIn: b
   const out: SolidlyRouteQuote[] = [];
   const push = (q: NonNullable<Awaited<ReturnType<typeof quote>>>) => {
     const path = [q.legs[0].from, ...q.legs.map(l => l.to)];
-    const tag = q.legs.map(l => (l.tickSpacing !== undefined ? "cl" + l.tickSpacing : l.stable ? "s" : "v")).join("-");
+    // The first Slipstream deployment keeps its plain ids; a later one carries its factory's first hex digits.
+    const tag = q.legs.map(l => (l.tickSpacing !== undefined ? "cl" + l.tickSpacing + (v.slipstream && !same(l.factory, v.slipstream.factory) ? "#" + l.factory.slice(2, 8) : "") : l.stable ? "s" : "v")).join("-");
     out.push({ id: `solidly:${v.id}:${tag}${q.legs.length === 2 ? "@" + path[1].slice(2, 8) : ""}`, venueId: v.id, label: v.label, chainId: v.chainId, legs: q.legs, path, pools: q.pools, fees: q.feePips, tokenIn: a, tokenOut: b, amountIn, amountOut: q.amountOut, hops: q.legs.length === 1 ? 1 : 2, best: false });
   };
   // Direct routes, each middle token and the concentrated pools are tried at the same time (they
@@ -229,10 +237,12 @@ async function quoteVenue(v: SolidlyVenueSpec, a: string, b: string, amountIn: b
     return quote([first.legs[0], second.legs[0]], amountIn);
   };
   const concentrated = async () => {
-    if (!v.slipstream) return [];
-    let spacings: number[] = [];
-    try { spacings = (CL_FACTORY.decodeFunctionResult("tickSpacings", await readers.call(v.rpcs, v.slipstream.factory, CL_FACTORY.encodeFunctionData("tickSpacings"), block))[0] as bigint[]).map(Number).filter(isSpacing); } catch { spacings = []; }
-    return Promise.all(spacings.slice(0, 12).map(tickSpacing => quote([{ from: a, to: b, stable: false, factory: v.slipstream!.factory, tickSpacing }], amountIn)));
+    const one = async (c: SolidlySlipstreamSpec) => {
+      let spacings: number[] = [];
+      try { spacings = (CL_FACTORY.decodeFunctionResult("tickSpacings", await readers.call(v.rpcs, c.factory, CL_FACTORY.encodeFunctionData("tickSpacings"), block))[0] as bigint[]).map(Number).filter(isSpacing); } catch { spacings = []; }
+      return Promise.all(spacings.slice(0, 12).map(tickSpacing => quote([{ from: a, to: b, stable: false, factory: c.factory, tickSpacing }], amountIn)));
+    };
+    return (await Promise.all(clSpecs(v).map(one))).flat();
   };
   const [direct, hops, cl] = await Promise.all([
     Promise.all([false, true].map(stable => quote([classicLeg(a, b, stable)], amountIn))),
@@ -282,7 +292,7 @@ function encodeSwap(legs: readonly SolidlyLeg[], recipient: string, amountIn: bi
 }
 
 /** Shape rules for a route: one or two classic legs of one factory, or exactly one Slipstream leg. */
-function assertRouteShape(legs: readonly SolidlyLeg[], factory: string, slipstream: SolidlySlipstreamSpec | undefined, tokenIn: string, tokenOut: string): void {
+function assertRouteShape(legs: readonly SolidlyLeg[], factory: string, slipstreams: readonly SolidlySlipstreamSpec[], tokenIn: string, tokenOut: string): void {
   const bad = () => new Error("SOLIDLY_CALLDATA_MISMATCH");
   if (legs.length < 1 || legs.length > 2) throw bad();
   const path = [legs[0].from, ...legs.map(l => l.to)];
@@ -290,14 +300,14 @@ function assertRouteShape(legs: readonly SolidlyLeg[], factory: string, slipstre
   legs.forEach((l, i) => { if (i > 0 && !same(l.from, legs[i - 1].to)) throw bad(); });
   if (!same(path[0], tokenIn) || !same(path[path.length - 1], tokenOut)) throw bad();
   if (legs.some(l => l.tickSpacing !== undefined)) {
-    if (legs.length !== 1 || !slipstream || !isSpacing(legs[0].tickSpacing) || legs[0].stable || !same(legs[0].factory, slipstream.factory)) throw bad();
+    if (legs.length !== 1 || !isSpacing(legs[0].tickSpacing) || legs[0].stable || !slipstreams.some(c => same(legs[0].factory, c.factory))) throw bad();
   } else if (legs.some(l => !same(l.factory, factory))) throw bad();
 }
 
 /** Decodes the calldata and requires every field, including each route's stable flag and factory, to equal the plan. */
 function assertCalldata(plan: SolidlySwapPlan): void {
   const r = plan.route, bad = () => new Error("SOLIDLY_CALLDATA_MISMATCH");
-  assertRouteShape(r.legs, r.factory, r.slipstream, r.tokenIn, r.tokenOut);
+  assertRouteShape(r.legs, r.factory, r.slipstream ? [r.slipstream] : [], r.tokenIn, r.tokenOut);
   if (r.pools.length !== r.legs.length || r.path.length !== r.legs.length + 1 || r.path.some((t, i) => !same(t, i === 0 ? r.legs[0].from : r.legs[i - 1].to))) throw bad();
   if (!Number.isSafeInteger(plan.deadline) || plan.deadline <= 0) throw bad();
   const cl = isCl(r.legs);
@@ -333,11 +343,11 @@ export async function buildSolidlySwapPlan(input: { venue: SolidlyVenueSpec; rou
   if (!Number.isInteger(slippageBps) || slippageBps < 0 || slippageBps > V2_MAX_SLIPPAGE_BPS) throw new Error("SOLIDLY_SLIPPAGE_INVALID");
   if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) throw new Error("SOLIDLY_DEADLINE_INVALID");
   const recipient = normalize(input.recipient);
-  const router = venue.router.toLowerCase(), clRouter = venue.slipstream?.swapRouter.toLowerCase();
-  if (recipient === ZERO || recipient === router || recipient === clRouter) throw new Error("SOLIDLY_ADDRESS_INVALID");
+  const router = venue.router.toLowerCase(), clRouters = clSpecs(venue).map(c => c.swapRouter.toLowerCase());
+  if (recipient === ZERO || recipient === router || clRouters.includes(recipient)) throw new Error("SOLIDLY_ADDRESS_INVALID");
   const legs: SolidlyLeg[] = input.routes.map(l => ({ from: normalize(l.from), to: normalize(l.to), stable: l.stable === true, factory: normalize(l.factory), ...(l.tickSpacing !== undefined ? { tickSpacing: l.tickSpacing } : {}) }));
   if (legs.length < 1) throw new Error("SOLIDLY_ROUTE_INVALID");
-  try { assertRouteShape(legs, venue.factory, venue.slipstream, legs[0].from, legs[legs.length - 1].to); } catch { throw new Error("SOLIDLY_ROUTE_INVALID"); }
+  try { assertRouteShape(legs, venue.factory, clSpecs(venue), legs[0].from, legs[legs.length - 1].to); } catch { throw new Error("SOLIDLY_ROUTE_INVALID"); }
   await assertChain(venue, readers);
   const block = await readers.head(venue.rpcs);
   const proof = await proveRoute(venue, legs, amountIn, readers, block, "SOLIDLY_POOL_NOT_FOUND");
@@ -346,14 +356,15 @@ export async function buildSolidlySwapPlan(input: { venue: SolidlyVenueSpec; rou
   if (amountOutMin <= 0n) throw new Error("SOLIDLY_AMOUNT_INVALID");
   const deadline = nowSeconds + V2_DEADLINE_SECONDS;
   const cl = isCl(legs);
-  const target = cl ? clRouter! : router;
+  const spec = cl ? clSpecFor(venue, legs[0].factory)! : venue.slipstream;
+  const target = cl ? spec!.swapRouter.toLowerCase() : router;
   const path = [legs[0].from, ...legs.map(l => l.to)];
   const base = {
     chainId: venue.chainId,
     approval: { token: path[0], spender: target, amount: amountIn },
     swap: { to: target, data: encodeSwap(legs, recipient, amountIn, amountOutMin, deadline), value: 0n as const },
     amountOutMin, expectedOut, deadline,
-    route: { venueId: venue.id, rpcs: [...venue.rpcs], factory: venue.factory.toLowerCase(), router, ...(venue.slipstream ? { slipstream: { factory: venue.slipstream.factory.toLowerCase(), quoter: venue.slipstream.quoter.toLowerCase(), swapRouter: venue.slipstream.swapRouter.toLowerCase() } } : {}), pools: proof.pools, legs, path, tokenIn: path[0], tokenOut: path[path.length - 1], amountIn, recipient, slippageBps, block },
+    route: { venueId: venue.id, rpcs: [...venue.rpcs], factory: venue.factory.toLowerCase(), router, ...(spec ? { slipstream: { factory: spec.factory.toLowerCase(), quoter: spec.quoter.toLowerCase(), swapRouter: spec.swapRouter.toLowerCase() } } : {}), pools: proof.pools, legs, path, tokenIn: path[0], tokenOut: path[path.length - 1], amountIn, recipient, slippageBps, block },
   };
   const quoteFingerprint = keccak256(toUtf8Bytes(JSON.stringify(["realdex.solidly-route-quote.v1", base.chainId, target, base.route.factory, proof.pools, legs.map(l => [l.from, l.to, l.stable, l.factory, l.tickSpacing ?? null]), amountIn.toString(), amountOutMin.toString(), expectedOut.toString(), deadline, recipient, block])));
   const plan: SolidlySwapPlan = { ...base, quoteFingerprint };

@@ -124,7 +124,7 @@ describe("parseSolidlyVenues", () => {
   });
   const withVenue = (patch: (v: Record<string, any>) => void) => { const copy = JSON.parse(JSON.stringify(venuesExample)); patch(copy.venues[0]); return copy; };
   it("accepts a venue without Slipstream", () => {
-    const v = parseSolidlyVenues(withVenue(x => { delete x.slipstream; }));
+    const v = parseSolidlyVenues(withVenue(x => { delete x.slipstream; delete x.slipstreamMore; }));
     expect(v[0].slipstream).toBeUndefined();
   });
   it("refuses unknown fields, kinds, schemas and bad shapes", () => {
