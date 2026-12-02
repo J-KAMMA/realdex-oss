@@ -65,7 +65,7 @@ const view = async (to: string, data: string) => BigInt(await rpcCall("eth_call"
 async function startAnvil(): Promise<ChildProcess> {
   // Fixed block: a few blocks behind the head, so every read of the run sees the same state.
   const head = await (await fetch(ETH_FORK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }) })).json() as { result: string };
-  const child = spawn(ANVIL, ["--fork-url", ETH_FORK, "--fork-block-number", String(Number(BigInt(head.result)) - 20), "--port", String(PORT), "--chain-id", "1", "--retries", "8", "--timeout", "60000", "--no-rate-limit", "--silent"], { stdio: "ignore" });
+  const child = spawn(ANVIL, ["--fork-url", ETH_FORK, "--fork-block-number", String(Number(BigInt(head.result)) - 20), "--port", String(PORT), "--chain-id", "1", "--retries", "8", "--timeout", "60000", "--silent"], { stdio: "ignore" });
   for (let i = 0; i < 200; i++) { try { await rpcCall("eth_blockNumber"); return child; } catch { await new Promise(r => setTimeout(r, 300)); } }
   child.kill("SIGTERM");
   throw new Error("anvil did not start on " + PORT);
@@ -110,7 +110,13 @@ describe("USDC -> USDT 10,000 through the cross-chain planner and runner, Uniswa
 
     const sent: { to: string; data: string; value: bigint }[] = [];
     let requests = 0;
-    const raw = async (c: { to: string; data: string; value: bigint }) => { sent.push(c); return await rpcCall("eth_sendTransaction", [{ from: account, to: c.to, data: c.data, value: "0x" + c.value.toString(16) }]) as string; };
+    // Each call is mined before the next is sent: anvil's forking backend can stop answering when several transactions are mined at once against cold forked state.
+    const raw = async (c: { to: string; data: string; value: bigint }) => {
+      sent.push(c);
+      const hash = await rpcCall("eth_sendTransaction", [{ from: account, to: c.to, data: c.data, value: "0x" + c.value.toString(16) }]) as string;
+      for (let i = 0; i < 6000; i++) { if (await rpcCall("eth_getTransactionReceipt", [hash])) return hash; await new Promise(r => setTimeout(r, 100)); }
+      throw new Error("transaction not mined " + hash);
+    };
     const wallet: CrosschainWallet = {
       account: async () => account, chainId: async () => 1, switchChain: async () => {},
       send: async (_chainId, c) => { requests++; return raw(c); },
