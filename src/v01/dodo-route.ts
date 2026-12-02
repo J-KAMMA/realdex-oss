@@ -20,6 +20,16 @@ import { V2_DEADLINE_SECONDS, V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, type 
 // against a minimum). It has no broker fee and takes no fee of its own. Its output goes to the
 // sender, so a plan exists only when the recipient is the sender.
 
+// Where dodo-venues.example.json's addresses come from (read 2026-12-03, each also checked on chain):
+//  - DODO's contract list, linked from docs.dodoex.io/en/developer/contracts/dodo-v1-v2/contracts-address:
+//    https://api.dodoex.io/dodo-contract/list?version=v1,v2 gives, for chain 8453 and 42161, "DODOV2Proxy"
+//    (the DODOV2Proxy02 code, whose source is github.com/DODOEX/contractV2 contracts/SmartRoute/DODOV2Proxy02.sol),
+//    DODOApprove, DODOApproveProxy, DVMFactory, DPPFactory and DSPFactory.
+//  - Arbitrum's second DPP factory (0xDdB1...94A9) is not in that list; it is what the listed proxy itself
+//    returns from _DPP_FACTORY_(), so it is the proxy's own factory.
+//  - On chain: proxy._DODO_APPROVE_PROXY_() = approveProxy, approveProxy._DODO_APPROVE_() = approve,
+//    approve._DODO_PROXY_() = approveProxy, approveProxy.isAllowedProxy(proxy) = true, and on both chains
+//    proxy._DVM_FACTORY_() = the listed DVMFactory (assertLinkage repeats the first four at every plan).
 export const DODO_VENUES_SCHEMA = "realdex.dodo-venues.v1";
 const MAX_VENUES = 30;
 const MAX_FACTORIES = 8;

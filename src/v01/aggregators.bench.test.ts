@@ -6,6 +6,8 @@ import { parseV3Venues } from "./v3-route";
 import { parseSolidlyVenues } from "./solidly-route";
 import { NATIVE_TOKEN, liveGasPriceReader, planCrosschain } from "./crosschain";
 import { hintedRoute, kyberRouteHints } from "./route-hints";
+import { parseDodoVenues } from "./dodo-route";
+import dodoVenuesExample from "./dodo-venues.example.json";
 import marketListExample from "./market-list.example.json";
 import v3VenuesExample from "./v3-venues.example.json";
 import solidlyVenuesExample from "./solidly-venues.example.json";
@@ -18,6 +20,8 @@ const MARKETS = parseMarketList(marketListExample), V3 = parseV3Venues(v3VenuesE
 // BENCH_NO_WOOFI=1 leaves WOOFi out of both RealDEX paths, for before/after runs.
 const WOOFI = process.env.BENCH_NO_WOOFI === "1" ? [] : parseWoofiVenues(woofiVenuesExample);
 const ME = "0x000000000000000000000000000000000000dEaD";
+// BENCH_NO_DODO=1 leaves DODO V2 pools out of both searches, for before/after runs.
+const DODO = process.env.BENCH_NO_DODO === "1" ? [] : parseDodoVenues(dodoVenuesExample);
 const N = NATIVE_TOKEN;
 const W: Record<number, string> = { 1: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", 10: "0x4200000000000000000000000000000000000006", 137: "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", 8453: "0x4200000000000000000000000000000000000006", 42161: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", 43114: "0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7" };
 const USDC: Record<number, string> = { 1: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", 10: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", 137: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", 8453: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", 42161: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", 43114: "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E" };
@@ -78,14 +82,14 @@ it.skipIf(process.env.BENCH !== "1")("compares RealDEX with keyless aggregators"
     const dOut = await decimalsOf(t.chainId, t.tokenOut).catch(() => 18);
     const take = async (name: string, f: () => Promise<bigint>) => { const t0 = Date.now(); try { row[name] = (await f()).toString(); } catch (err) { row[name] = "ERR " + String((err as Error).message).slice(0, 40); } row[name + "Ms"] = Date.now() - t0; };
     await take("realdexCross", async () => {
-      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, ...(process.env.BENCH_NO_SOLIDLY === "1" ? {} : { solidlyVenues: SOLIDLY }), woofiVenues: WOOFI, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints, hintParallel: process.env.BENCH_HINT === "parallel" });
+      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, ...(process.env.BENCH_NO_SOLIDLY === "1" ? {} : { solidlyVenues: SOLIDLY }), woofiVenues: WOOFI, ...(DODO.length ? { dodoVenues: DODO } : {}), readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints, hintParallel: process.env.BENCH_HINT === "parallel" });
       const best = plan.candidates.map((c) => c.expectedOut).sort((a, b) => (a > b ? -1 : 1))[0];
       if (best === undefined) throw new Error(plan.rejections[0]?.code ?? "none");
       return best;
     });
     await take("realdexSwap", async () => {
       const tin = t.tokenIn === N ? W[t.chainId] : t.tokenIn;
-      const routes = await hintedRoute(hints, MARKETS, V3, tin, t.tokenOut, t.amountIn, liveV2Readers(), t.chainId, [], SOLIDLY, WOOFI, { parallel: process.env.BENCH_HINT === "parallel" });
+      const routes = await hintedRoute(hints, MARKETS, V3, tin, t.tokenOut, t.amountIn, liveV2Readers(), t.chainId, [], SOLIDLY, WOOFI, { parallel: process.env.BENCH_HINT === "parallel" }, DODO.length ? { venues: DODO, trader: ME } : undefined);
       if (!routes.length) throw new Error("none");
       return routes[0].amountOut;
     });
