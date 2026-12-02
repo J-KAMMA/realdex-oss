@@ -17,7 +17,7 @@ const ANVIL = process.env.REALDEX_ANVIL ?? "anvil";
 const ERC20 = new Interface(["function allowance(address,address) view returns (uint256)", "function balanceOf(address) view returns (uint256)"]);
 const CHAINS = [
   { name: "Base", chainId: 8453, fork: process.env.REALDEX_CROSSCHAIN_BASE_FORK_URL ?? "https://mainnet.base.org", weth: "0x4200000000000000000000000000000000000006", venueId: "base-dodo", native: true },
-  { name: "Arbitrum One", chainId: 42161, fork: process.env.REALDEX_CROSSCHAIN_ARBITRUM_FORK_URL ?? "https://arb1.arbitrum.io/rpc", weth: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", venueId: "arb-dodo", native: false },
+  { name: "Arbitrum One", chainId: 42161, fork: process.env.REALDEX_CROSSCHAIN_ARBITRUM_FORK_URL ?? "https://arb1.arbitrum.io/rpc", weth: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", venueId: "arb-dodo", native: true },
 ];
 
 for (const chain of CHAINS) {
@@ -81,8 +81,6 @@ for (const chain of CHAINS) {
     it("ETH to USDC: wrap, one exact approval to DODOApprove, one dodoSwapV2TokenToToken; the exact quoted amount arrives and the allowance is spent", async () => {
       const amount = 10n ** 18n;
       const before = await view(usdc, ERC20.encodeFunctionData("balanceOf", [account]));
-      // Arbitrum's WETH does not emit WETH9's Deposit event, which the runner's wrap step reads back, so there the test wraps by hand and starts from WETH.
-      if (!chain.native) await rpcCall("eth_sendTransaction", [{ from: account, to: chain.weth, data: "0xd0e30db0", value: "0x" + amount.toString(16) }]);
       const { plan, chosen, sent, final } = await run({ token: chain.native ? NATIVE_TOKEN : chain.weth, amount }, usdc);
       console.log("DODO-ETH-USDC", chain.name, JSON.stringify({ route: chosen.sourceRoute!.id, expectedOut: chosen.expectedOut.toString(), minOut: chosen.minOut.toString() }));
       expect(chosen.steps.map(s => s.kind)).toEqual(chain.native ? ["wrap", "swap"] : ["swap"]);

@@ -89,6 +89,17 @@ const padAddr = (a: string) => "0x" + "0".repeat(24) + a.toLowerCase().slice(2);
 const lc = (s: string) => s.toLowerCase();
 const fail = (code: string, extra: Record<string, unknown> = {}): never => { throw Object.assign(new Error(code), extra); };
 
+/**
+ * Proof that a deposit() wrapped exactly `amount` for `account`, from the wrapped token itself (the address
+ * comes from the constant table only). WETH9 and its forks (Ethereum, Optimism, BNB Chain, Avalanche, Base)
+ * emit Deposit(dst, wad); Arbitrum's aeWETH emits Transfer(0x0, dst, wad) instead, checked on a fork.
+ */
+export function wrapProven(logs: readonly ReceiptLog[], wrappedToken: string, account: string, amount: bigint): boolean {
+  return logs.some(l => lc(l.address) === lc(wrappedToken) && /^0x[0-9a-f]{64}$/i.test(l.data) && BigInt(l.data) === amount && (
+    (l.topics.length === 2 && lc(l.topics[0]) === DEPOSIT_TOPIC && lc(l.topics[1]) === padAddr(account))
+    || (l.topics.length === 3 && lc(l.topics[0]) === TRANSFER_TOPIC && BigInt(l.topics[1]) === 0n && lc(l.topics[2]) === padAddr(account))));
+}
+
 /** Sum of Transfer(any -> holder) amounts of `token` in a receipt: what a swap delivered. */
 export function receivedFromLogs(logs: readonly ReceiptLog[], token: string, holder: string): bigint {
   let total = 0n;
@@ -309,8 +320,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
         const wrappedToken = CROSSCHAIN_WRAPPED_NATIVE[step.chainId];
         if (!wrappedToken) return fail("CROSSCHAIN_STATE_INVALID");
         // WETH9 Deposit(address indexed dst, uint256 wad), from the wrapped token itself, for this account and exactly this amount.
-        const ok = receipt.logs.some(l => lc(l.address) === lc(wrappedToken) && l.topics.length === 2 && lc(l.topics[0]) === DEPOSIT_TOPIC && lc(l.topics[1]) === padAddr(req.account) && /^0x[0-9a-f]{64}$/i.test(l.data) && BigInt(l.data) === req.amountIn);
-        if (!ok) fail("CROSSCHAIN_OUTPUT_UNREADABLE");
+        if (!wrapProven(receipt.logs, wrappedToken, req.account, req.amountIn)) fail("CROSSCHAIN_OUTPUT_UNREADABLE");
         return { amountIn: req.amountIn, amountOut: req.amountIn };
       }
       case "swap": { const out = receivedFromLogs(receipt.logs, req.tokenOut, req.recipient); if (out <= 0n) fail("CROSSCHAIN_OUTPUT_UNREADABLE"); return { amountIn: req.amountIn, amountOut: out }; }

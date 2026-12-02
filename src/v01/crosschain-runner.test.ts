@@ -2,7 +2,7 @@ import { Interface, id } from "ethers";
 import { describe, expect, it } from "vitest";
 import { CCTP_V2_CHAINS, addressToBytes32, encodeCctpV2Message, type CctpFees } from "./cctp-v2";
 import { NATIVE_TOKEN, parseCrosschainState, planCrosschain, type CrosschainCandidate, type CrosschainPlan, type CrosschainState } from "./crosschain";
-import { runCrosschain, type CrosschainWallet, type RunnerReaders, type RunnerStatusCode, type WalletCall } from "./crosschain-runner";
+import { runCrosschain, wrapProven, type CrosschainWallet, type RunnerReaders, type RunnerStatusCode, type WalletCall } from "./crosschain-runner";
 import type { V2MarketSpec } from "./uniswap-v2-market";
 
 const BASE = CCTP_V2_CHAINS[8453], ARB = CCTP_V2_CHAINS[42161];
@@ -264,6 +264,28 @@ describe("runCrosschain native coin in", () => {
       expect(sim.sends).toHaveLength(1);
     });
   }
+
+  describe("wrapProven (Deposit or Transfer from 0x0)", () => {
+    const Z = "0x" + "0".repeat(40), W = "0x" + "77".repeat(20), AMT = E18;
+    const mint = (o: { addr?: string; from?: string; to?: string; v?: bigint } = {}) => transfer(o.addr ?? W, o.from ?? Z, o.to ?? ACCOUNT, o.v ?? AMT);
+    const dep = (o: { addr?: string; to?: string; v?: bigint } = {}) => ({ address: o.addr ?? W, topics: [DEPOSIT, "0x" + pad(o.to ?? ACCOUNT)], data: "0x" + pad(o.v ?? AMT) });
+    it("accepts a Deposit log", () => expect(wrapProven([dep()], W, ACCOUNT, AMT)).toBe(true));
+    it("accepts Transfer(0x0 -> account) as Arbitrum aeWETH emits", () => expect(wrapProven([mint()], W, ACCOUNT, AMT)).toBe(true));
+    it("rejects a wrong emitter", () => {
+      expect(wrapProven([mint({ addr: "0x" + "55".repeat(20) })], W, ACCOUNT, AMT)).toBe(false);
+      expect(wrapProven([dep({ addr: "0x" + "55".repeat(20) })], W, ACCOUNT, AMT)).toBe(false);
+    });
+    it("rejects a wrong amount", () => {
+      expect(wrapProven([mint({ v: AMT - 1n })], W, ACCOUNT, AMT)).toBe(false);
+      expect(wrapProven([mint({ v: AMT + 1n })], W, ACCOUNT, AMT)).toBe(false);
+    });
+    it("rejects a wrong destination", () => expect(wrapProven([mint({ to: RECIPIENT })], W, ACCOUNT, AMT)).toBe(false));
+    it("rejects a Transfer whose source is not 0x0", () => expect(wrapProven([mint({ from: "0x" + "11".repeat(20) })], W, ACCOUNT, AMT)).toBe(false));
+    it("rejects no logs and malformed data", () => {
+      expect(wrapProven([], W, ACCOUNT, AMT)).toBe(false);
+      expect(wrapProven([{ ...mint(), data: "0x01" }], W, ACCOUNT, AMT)).toBe(false);
+    });
+  });
 
   it("resumes after a confirmed wrap without wrapping again", async () => {
     const sim = newSim(), p = await setupNative();
