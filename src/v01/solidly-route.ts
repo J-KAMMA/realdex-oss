@@ -218,23 +218,30 @@ async function quoteVenue(v: SolidlyVenueSpec, a: string, b: string, amountIn: b
     const tag = q.legs.map(l => (l.tickSpacing !== undefined ? "cl" + l.tickSpacing : l.stable ? "s" : "v")).join("-");
     out.push({ id: `solidly:${v.id}:${tag}${q.legs.length === 2 ? "@" + path[1].slice(2, 8) : ""}`, venueId: v.id, label: v.label, chainId: v.chainId, legs: q.legs, path, pools: q.pools, fees: q.feePips, tokenIn: a, tokenOut: b, amountIn, amountOut: q.amountOut, hops: q.legs.length === 1 ? 1 : 2, best: false });
   };
-  const direct = await Promise.all([false, true].map(stable => quote([classicLeg(a, b, stable)], amountIn)));
-  for (const q of direct) if (q) push(q);
-  for (const x of intermediates.slice(0, MAX_INTERMEDIATES)) {
-    if (x === a || x === b) continue;
+  // Direct routes, each middle token and the concentrated pools are tried at the same time (they
+  // share pool reads through ctx); the results are listed in the same order as before.
+  const twoHop = async (x: string) => {
+    if (x === a || x === b) return null;
     const first = await bestLeg(a, x, amountIn);
-    if (!first) continue;
+    if (!first) return null;
     const second = await bestLeg(x, b, first.amountOut);
-    if (!second) continue;
-    const whole = await quote([first.legs[0], second.legs[0]], amountIn);
-    if (whole) push(whole);
-  }
-  if (v.slipstream) {
+    if (!second) return null;
+    return quote([first.legs[0], second.legs[0]], amountIn);
+  };
+  const concentrated = async () => {
+    if (!v.slipstream) return [];
     let spacings: number[] = [];
     try { spacings = (CL_FACTORY.decodeFunctionResult("tickSpacings", await readers.call(v.rpcs, v.slipstream.factory, CL_FACTORY.encodeFunctionData("tickSpacings"), block))[0] as bigint[]).map(Number).filter(isSpacing); } catch { spacings = []; }
-    const cl = await Promise.all(spacings.slice(0, 12).map(tickSpacing => quote([{ from: a, to: b, stable: false, factory: v.slipstream!.factory, tickSpacing }], amountIn)));
-    for (const q of cl) if (q) push(q);
-  }
+    return Promise.all(spacings.slice(0, 12).map(tickSpacing => quote([{ from: a, to: b, stable: false, factory: v.slipstream!.factory, tickSpacing }], amountIn)));
+  };
+  const [direct, hops, cl] = await Promise.all([
+    Promise.all([false, true].map(stable => quote([classicLeg(a, b, stable)], amountIn))),
+    Promise.all(intermediates.slice(0, MAX_INTERMEDIATES).map(twoHop)),
+    concentrated(),
+  ]);
+  for (const q of direct) if (q) push(q);
+  for (const q of hops) if (q) push(q);
+  for (const q of cl) if (q) push(q);
   return out;
 }
 

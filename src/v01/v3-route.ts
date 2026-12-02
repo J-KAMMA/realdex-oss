@@ -163,18 +163,23 @@ async function quoteVenue(v: V3VenueSpec, a: string, b: string, amountIn: bigint
     id: `v3:${v.id}:${q.tokens.length === 2 ? q.fees[0] : `${q.fees[0]}-${q.fees[1]}@${q.tokens[1].slice(2, 8)}`}`, venueId: v.id, label: v.label, chainId: v.chainId,
     path: q.tokens, fees: q.fees, pools: q.pools, tokenIn: a, tokenOut: b, amountIn, amountOut: q.amountOut, gasEstimate: q.gasEstimate, hops: q.tokens.length === 2 ? 1 : 2, best: false,
   });
-  const direct = await Promise.all(v.feeTiers.map(fee => quote([a, b], [fee], amountIn)));
-  for (const q of direct) if (q) push(q);
-  // Two hops: pick each leg's best tier greedily, then let QuoterV2 price the whole path.
-  for (const x of intermediates.slice(0, MAX_INTERMEDIATES)) {
-    if (x === a || x === b) continue;
+  // Two hops: pick each leg's best tier greedily, then let QuoterV2 price the whole path. Each middle
+  // token is tried at the same time as the direct routes and the other middle tokens (they share pool
+  // reads through ctx); the results are listed in the same order as before.
+  const twoHop = async (x: string) => {
+    if (x === a || x === b) return null;
     const first = await bestTier(a, x, amountIn);
-    if (!first) continue;
+    if (!first) return null;
     const second = await bestTier(x, b, first.amountOut);
-    if (!second) continue;
-    const whole = await quote([a, x, b], [first.fees[0], second.fees[0]], amountIn);
-    if (whole) push(whole);
-  }
+    if (!second) return null;
+    return quote([a, x, b], [first.fees[0], second.fees[0]], amountIn);
+  };
+  const [direct, hops] = await Promise.all([
+    Promise.all(v.feeTiers.map(fee => quote([a, b], [fee], amountIn))),
+    Promise.all(intermediates.slice(0, MAX_INTERMEDIATES).map(twoHop)),
+  ]);
+  for (const q of direct) if (q) push(q);
+  for (const q of hops) if (q) push(q);
   return out;
 }
 
