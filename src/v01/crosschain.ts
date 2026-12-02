@@ -13,6 +13,7 @@ import { buildPsmSwapPlan, psmCounterparts, psmGuessOut, quotePsmVenues, revalid
 import { buildSolidlySwapPlan, revalidateSolidlySwapPlan, type SolidlySwapPlan, type SolidlyVenueSpec } from "./solidly-route";
 import { buildWoofiSwapPlan, revalidateWoofiSwapPlan, type WoofiSwapPlan, type WoofiVenueSpec } from "./woofi-route";
 import { buildDodoSwapPlan, revalidateDodoSwapPlan, type DodoSwapPlan, type DodoVenueSpec } from "./dodo-route";
+import { buildV4SwapPlan, revalidateV4SwapPlan, type V4SwapPlan, type V4VenueSpec } from "./v4-route";
 import { hintedRoute, type RouteHintReader } from "./route-hints";
 import { V2_EXECUTION_CHAIN_IDS, V2_MAX_SLIPPAGE_BPS, buildV2RoutePlan, revalidateV2RoutePlan, type V2Readers, type V2RoutePlan } from "./v2-route";
 import { bestRoute, buildV3SplitSwapPlan, buildV3SwapPlan, revalidateV3SplitSwapPlan, revalidateV3SwapPlan, unifyPsmQuote, type UnifiedRoute, type V3SplitSwapPlan, type V3SwapPlan, type V3VenueSpec } from "./v3-route";
@@ -37,6 +38,8 @@ export const CROSSCHAIN_GAS_UNITS = Object.freeze({
   approve: 60_000n,
   v2Swap1: 200_000n, v2Swap2: 320_000n,
   v3Swap1: 220_000n, v3Swap2: 350_000n,
+  /** UniversalRouter V4_SWAP through one pool, plus the Permit2.approve that precedes it. */
+  v4Swap1: 320_000n,
   /** LitePSM sellGem/buyGem: two token transfers and a fee branch; Sky's USDS wrapper adds a join and an exit, so the larger figure is used. */
   psmSwap: 230_000n,
   cctpBurn: 250_000n,
@@ -159,7 +162,7 @@ export function liveGasPriceReader(fetchImpl: typeof fetch = fetch): GasPriceRea
 const routePoolFeeBps = (route: UnifiedRoute): number => route.kind === "v2" ? route.quote.legQuotes.reduce((s, l) => s + l.feeBps, 0)
   : route.kind === "v3split" ? Number(route.quote.legs.reduce((s, l) => s + BigInt(l.fees.reduce((x, f) => x + f, 0)) * l.amountIn, 0n) * 1_000n / route.quote.amountIn) / 100_000
   : route.quote.fees.reduce((s, f) => s + f, 0) / 100;
-const routeGasUnits = (route: UnifiedRoute): bigint => route.kind === "psm" ? CROSSCHAIN_GAS_UNITS.psmSwap : route.kind === "v3split" ? route.quote.legs.reduce((s, l) => s + (l.path.length === 2 ? CROSSCHAIN_GAS_UNITS.v3Swap1 : CROSSCHAIN_GAS_UNITS.v3Swap2), 0n) : route.kind === "v2" ? (route.hops === 1 ? CROSSCHAIN_GAS_UNITS.v2Swap1 : CROSSCHAIN_GAS_UNITS.v2Swap2) : (route.hops === 1 ? CROSSCHAIN_GAS_UNITS.v3Swap1 : CROSSCHAIN_GAS_UNITS.v3Swap2);
+const routeGasUnits = (route: UnifiedRoute): bigint => route.kind === "v4" ? CROSSCHAIN_GAS_UNITS.v4Swap1 : route.kind === "psm" ? CROSSCHAIN_GAS_UNITS.psmSwap : route.kind === "v3split" ? route.quote.legs.reduce((s, l) => s + (l.path.length === 2 ? CROSSCHAIN_GAS_UNITS.v3Swap1 : CROSSCHAIN_GAS_UNITS.v3Swap2), 0n) : route.kind === "v2" ? (route.hops === 1 ? CROSSCHAIN_GAS_UNITS.v2Swap1 : CROSSCHAIN_GAS_UNITS.v2Swap2) : (route.hops === 1 ? CROSSCHAIN_GAS_UNITS.v3Swap1 : CROSSCHAIN_GAS_UNITS.v3Swap2);
 const applySlippage = (amount: bigint, slippageBps: number) => (amount * BigInt(10_000 - slippageBps)) / 10_000n;
 const MILLI = 10_000_000n;
 /** Circle's published fee at this amount without the burn's cap margin: what is expected to be taken. */
@@ -195,6 +198,8 @@ export type PlanCrosschainInput = {
   dodoVenues?: readonly DodoVenueSpec[];
   /** Sky/Maker LitePSM venues (USDC for DAI or USDS); omitted, none is searched. */
   psmVenues?: readonly PsmVenueSpec[];
+  /** Uniswap V4 (pools without a hook, unless a venue lists the hook); omitted, none is searched. */
+  v4Venues?: readonly V4VenueSpec[];
   /**
    * Also build same-chain two-hop candidates (the PSM first, then the best route from DAI onward) as
    * steps psm-swap + swap. Off by default: on the listed Ethereum venues it never beat the best direct
@@ -236,8 +241,12 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   const woofiVenues = input.woofiVenues ?? [];
   const dodoVenues = input.dodoVenues ?? [];
   const psmVenues = input.psmVenues ?? [];
+  const v4Venues = input.v4Venues ?? [];
   const slippageBps = input.slippageBps ?? CROSSCHAIN_DEFAULT_SLIPPAGE_BPS;
   const approvalStepSignatures = input.atomicBatch ? 1 : 2;
+  // A V4 swap needs two exact allowances (token to Permit2, Permit2 to the router) before the swap: 3 signatures, or 1 as a batch.
+  const swapApprovals = (route: UnifiedRoute): number => (route.kind === "v4" ? 2 : 1);
+  const swapSignatures = (route: UnifiedRoute): number => (route.kind === "v4" ? (input.atomicBatch ? 1 : 3) : approvalStepSignatures);
   checkSlippage(slippageBps);
   if (typeof from.amount !== "bigint" || from.amount <= 0n || !Number.isSafeInteger(from.chainId) || !Number.isSafeInteger(to.chainId) || !Number.isSafeInteger(input.nowSeconds) || input.nowSeconds <= 0) bad();
   const nativeIn = typeof from.token === "string" && from.token.toLowerCase() === NATIVE_TOKEN;
@@ -262,7 +271,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     const key = `${chainId}:${a}:${b}:${amount}:${toAccount && dodoVenues.length ? "d" : ""}`;
     const dodo = toAccount && dodoVenues.length ? { venues: dodoVenues, trader: account } : undefined;
     let quote = routeQuotes.get(key);
-    if (!quote) { quote = (input.routeHints ? hintedRoute(input.routeHints, v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, woofiVenues, { parallel: input.hintParallel }, dodo, psmVenues) : bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, false, woofiVenues, dodo, psmVenues)).catch(() => [] as UnifiedRoute[]); routeQuotes.set(key, quote); }
+    if (!quote) { quote = (input.routeHints ? hintedRoute(input.routeHints, v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, woofiVenues, { parallel: input.hintParallel, v4Venues }, dodo, psmVenues) : bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, false, woofiVenues, dodo, psmVenues, v4Venues)).catch(() => [] as UnifiedRoute[]); routeQuotes.set(key, quote); }
     return quote;
   };
   const outputToAccount = recipient === account;
@@ -280,7 +289,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     if (!input.readGasPrice) return null;
     try { const p = await input.readGasPrice(rpcs); return p > 0n ? p : null; } catch { return null; }
   };
-  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? solidlyVenues.find(v => v.chainId === chainId)?.rpcs ?? woofiVenues.find(v => v.chainId === chainId)?.rpcs ?? dodoVenues.find(v => v.chainId === chainId)?.rpcs ?? psmVenues.find(v => v.chainId === chainId)?.rpcs ?? [];
+  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? solidlyVenues.find(v => v.chainId === chainId)?.rpcs ?? woofiVenues.find(v => v.chainId === chainId)?.rpcs ?? dodoVenues.find(v => v.chainId === chainId)?.rpcs ?? psmVenues.find(v => v.chainId === chainId)?.rpcs ?? v4Venues.find(v => v.chainId === chainId)?.rpcs ?? [];
   /** native gas (wei) -> `token` base units on `chainId`, through the wrapped native token's best on-list route; null if there is none. */
   const nativeToToken = async (chainId: number, token: string, wei: bigint): Promise<bigint | null> => {
     const w = wrapped(chainId);
@@ -326,7 +335,7 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
       const expectedOut = route.amountOut, minOut = applySlippage(expectedOut, slippageBps);
       out.push(withWrap({
         id: `swap:${route.id}`, kind: "swap", speed: null, sourceRoute: route, destinationRoute: null,
-        steps: [{ kind: "swap", chainId: from.chainId, approvals: 1, signatures: approvalStepSignatures }],
+        steps: [{ kind: "swap", chainId: from.chainId, approvals: swapApprovals(route), signatures: swapSignatures(route) }],
         estimatedSeconds: CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap,
         stages: { sourceSwap: { amountIn: from.amount, expectedOut, minOut }, burn: null, destinationSwap: null },
         expectedOut, minOut,
@@ -421,9 +430,9 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
       if (srcUsdcGas !== null && dstUsdcGas !== null) inTokenOut = ((srcUsdcGas + dstUsdcGas) * expectedOut) / expectedMinted;
     }
     const steps: CrosschainStepSummary[] = [];
-    if (sourceRoute) steps.push({ kind: "source-swap", chainId: src.chainId, approvals: 1, signatures: approvalStepSignatures });
+    if (sourceRoute) steps.push({ kind: "source-swap", chainId: src.chainId, approvals: swapApprovals(sourceRoute), signatures: swapSignatures(sourceRoute) });
     steps.push({ kind: "burn", chainId: src.chainId, approvals: 1, signatures: approvalStepSignatures }, { kind: "attestation", chainId: src.chainId, approvals: 0, signatures: 0 }, { kind: "mint", chainId: dst.chainId, approvals: 0, signatures: 1 });
-    if (destinationRoute) steps.push({ kind: "destination-swap", chainId: dst.chainId, approvals: 1, signatures: approvalStepSignatures });
+    if (destinationRoute) steps.push({ kind: "destination-swap", chainId: dst.chainId, approvals: swapApprovals(destinationRoute), signatures: swapSignatures(destinationRoute) });
     out.push(withWrap({
       id: `xc:${speed}:${sourceRoute?.id ?? "usdc"}>${destinationRoute?.id ?? "usdc"}`, kind: "bridge", speed, sourceRoute, destinationRoute, steps,
       estimatedSeconds: CROSSCHAIN_TIME_ESTIMATE_SECONDS[speed] + CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap * ((sourceRoute ? 1 : 0) + (destinationRoute ? 1 : 0)),
@@ -500,9 +509,9 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
         if (srcInBridge !== null && dstInOut !== null) inTokenOut = (srcInBridge * expectedOut) / outputExpected + dstInOut;
       }
       const steps: CrosschainStepSummary[] = [];
-      if (sourceRoute) steps.push({ kind: "source-swap", chainId: a.chainId, approvals: 1, signatures: approvalStepSignatures });
+      if (sourceRoute) steps.push({ kind: "source-swap", chainId: a.chainId, approvals: swapApprovals(sourceRoute), signatures: swapSignatures(sourceRoute) });
       steps.push({ kind: "across-deposit", chainId: a.chainId, approvals: 1, signatures: approvalStepSignatures }, { kind: "across-fill", chainId: b.chainId, approvals: 0, signatures: 0 });
-      if (destinationRoute) steps.push({ kind: "destination-swap", chainId: b.chainId, approvals: 1, signatures: approvalStepSignatures });
+      if (destinationRoute) steps.push({ kind: "destination-swap", chainId: b.chainId, approvals: swapApprovals(destinationRoute), signatures: swapSignatures(destinationRoute) });
       out.push(withWrap({
         id: `ac:${asset.toLowerCase()}:${sourceRoute?.id ?? "direct"}>${destinationRoute?.id ?? "direct"}`, kind: "across", speed: null, sourceRoute, destinationRoute, steps,
         estimatedSeconds: Math.max(5, quote.estimatedFillTimeSec) + CROSSCHAIN_TIME_ESTIMATE_SECONDS.perSwap * ((sourceRoute ? 1 : 0) + (destinationRoute ? 1 : 0)),
@@ -581,10 +590,12 @@ export function practicalCandidates(plan: CrosschainPlan): CrosschainPlan {
 
 export type StepCall = { to: string; data: string; value: bigint };
 export type StepApproval = StepCall & { token: string; spender: string; amount: bigint };
-export type BuiltStep<P> = { chainId: number; calls: StepCall[]; approval?: StepApproval; expectedOut: bigint; minOut: bigint; plan: P };
-export type SwapStepPlan = { kind: "v2"; plan: V2RoutePlan } | { kind: "v3"; plan: V3SwapPlan } | { kind: "v3split"; plan: V3SplitSwapPlan } | { kind: "solidly"; plan: SolidlySwapPlan } | { kind: "woofi"; plan: WoofiSwapPlan } | { kind: "dodo"; plan: DodoSwapPlan } | { kind: "psm"; plan: PsmSwapPlan } | { kind: "none" };
+/** A Permit2 allowance (V4): Permit2.approve(token, spender, amount, expiration), sent after `approval` and before `calls`. */
+export type StepPermit = StepCall & { token: string; spender: string; amount: bigint; expiration: number };
+export type BuiltStep<P> = { chainId: number; calls: StepCall[]; approval?: StepApproval; permit?: StepPermit; expectedOut: bigint; minOut: bigint; plan: P };
+export type SwapStepPlan = { kind: "v2"; plan: V2RoutePlan } | { kind: "v3"; plan: V3SwapPlan } | { kind: "v3split"; plan: V3SplitSwapPlan } | { kind: "solidly"; plan: SolidlySwapPlan } | { kind: "woofi"; plan: WoofiSwapPlan } | { kind: "dodo"; plan: DodoSwapPlan } | { kind: "psm"; plan: PsmSwapPlan } | { kind: "v4"; plan: V4SwapPlan } | { kind: "none" };
 
-export type SwapStepInput = { chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; /** Receives the swap output. */ recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; /** Solidly-style venues, searched with the others; omitted, none. */ solidlyVenues?: readonly SolidlyVenueSpec[]; /** WOOFi venues, searched with the others; omitted, none. */ woofiVenues?: readonly WoofiVenueSpec[]; /** Sky/Maker LitePSM venues, searched with the others; omitted, none. */ psmVenues?: readonly PsmVenueSpec[]; /** DODO V2 venues; searched only when `sender` is given and is the recipient (the proxy pays its sender). */ dodoVenues?: readonly DodoVenueSpec[]; /** The account that signs this swap. */ sender?: string; /** A route from planning to build and re-prove; omitted, the best route is quoted afresh. */ route?: UnifiedRoute };
+export type SwapStepInput = { chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint; /** Receives the swap output. */ recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; /** Solidly-style venues, searched with the others; omitted, none. */ solidlyVenues?: readonly SolidlyVenueSpec[]; /** WOOFi venues, searched with the others; omitted, none. */ woofiVenues?: readonly WoofiVenueSpec[]; /** Sky/Maker LitePSM venues, searched with the others; omitted, none. */ psmVenues?: readonly PsmVenueSpec[]; /** DODO V2 venues; searched only when `sender` is given and is the recipient (the proxy pays its sender). */ dodoVenues?: readonly DodoVenueSpec[]; /** Uniswap V4 venues, searched with the others; omitted, none. */ v4Venues?: readonly V4VenueSpec[]; /** The account that signs this swap. */ sender?: string; /** A route from planning to build and re-prove; omitted, the best route is quoted afresh. */ route?: UnifiedRoute };
 
 /** The tokens a planned route passes through besides its two ends. */
 function plannedMiddles(route: UnifiedRoute, tokenIn: string, tokenOut: string): string[] {
@@ -602,6 +613,9 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
   const solidlyVenues = input.solidlyVenues ?? [], woofiVenues = input.woofiVenues ?? [];
   const dodoVenues = input.dodoVenues ?? [];
   const psmVenues = input.psmVenues ?? [];
+  const v4Venues = input.v4Venues ?? [];
+  // A pool key the planner took from a route finder is not on the venue's tier list, so the route's own key is offered to the fresh search (it still passes the hook rule and the state check).
+  const v4Named = input.route?.kind === "v4" ? [input.route.planner.key] : [];
   const sender = input.sender === undefined ? null : norm(input.sender);
   // A planned DODO route is re-quoted in its own pools (each still checked against the factory registry), so it can be found again however many pools the pair has.
   const plannedPools = input.route?.kind === "dodo" ? input.route.planner.legs.map(l => l.pool) : undefined;
@@ -611,10 +625,12 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
   // built as shown or not at all: if the fresh quote no longer lists it (a pool lost liquidity, a spacing
   // stopped quoting), the build is refused and the caller plans again, never swapped for another path.
   const planned = input.route;
-  const routes = await bestRoute(input.v2Markets, input.v3Venues, tokenIn, tokenOut, input.amountIn, input.readers, input.chainId, planned ? plannedMiddles(planned, tokenIn, tokenOut) : [], solidlyVenues, false, woofiVenues, dodo, psmVenues);
+  const routes = await bestRoute(input.v2Markets, input.v3Venues, tokenIn, tokenOut, input.amountIn, input.readers, input.chainId, planned ? plannedMiddles(planned, tokenIn, tokenOut) : [], solidlyVenues, false, woofiVenues, dodo, psmVenues, v4Venues, v4Named);
   if (!routes.length) throw new Error("CROSSCHAIN_NO_ROUTE");
   const route = planned ? routes.find(r => r.id === planned.id) : routes[0];
   if (!route) throw new Error("CROSSCHAIN_ROUTE_CHANGED");
+  // A V4 route is a pool key: the id carries only the start of the pool id, so the whole pool id must be the planned one.
+  if (planned?.kind === "v4" && (route.kind !== "v4" || route.planner.poolId !== planned.planner.poolId)) throw new Error("CROSSCHAIN_ROUTE_CHANGED");
   const { amountIn, readers, nowSeconds } = input;
   if (route.planner.kind === "v2") {
     const ids = route.planner.marketIds;
@@ -646,6 +662,15 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
     const plan = await buildWoofiSwapPlan({ venue, tokenIn, tokenOut, amountIn, slippageBps, recipient, nowSeconds, readers });
     await revalidateWoofiSwapPlan(plan, readers, nowSeconds);
     return { chainId: plan.chainId, calls: [{ to: plan.swap.to, data: plan.swap.data, value: 0n }], approval: approvalCall(plan.approval.token, plan.approval.spender, plan.approval.amount), expectedOut: plan.expectedOut, minOut: plan.amountOutMin, plan: { kind: "woofi", plan } };
+  }
+  if (route.planner.kind === "v4") {
+    const planner = route.planner;
+    const venue = v4Venues.find(v => v.id === planner.venueId && v.chainId === input.chainId);
+    if (!venue) throw new Error("CROSSCHAIN_ROUTE_UNKNOWN");
+    // Two exact allowances (token to Permit2, Permit2 to the UniversalRouter until the deadline), then the swap; the pool and quote are re-proved at a fresh agreed block.
+    const plan = await buildV4SwapPlan({ venue, key: planner.key, tokenIn, tokenOut, amountIn, slippageBps, recipient, nowSeconds, readers });
+    await revalidateV4SwapPlan(plan, readers, nowSeconds);
+    return { chainId: plan.chainId, calls: [{ to: plan.swap.to, data: plan.swap.data, value: 0n }], approval: approvalCall(plan.approval.token, plan.approval.spender, plan.approval.amount), permit: { ...plan.permit }, expectedOut: plan.expectedOut, minOut: plan.amountOutMin, plan: { kind: "v4", plan } };
   }
   if (route.planner.kind === "dodo") {
     const planner = route.planner;
@@ -688,7 +713,7 @@ export async function buildSwapStep(input: SwapStepInput): Promise<BuiltStep<Swa
 }
 
 /** Step 1 (skipped when tokenIn is already USDC): swap tokenIn for the source chain's USDC into the user's own account. */
-export function buildSourceSwapStep(input: { chainId: number; tokenIn: string; amountIn: bigint; account: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues?: readonly SolidlyVenueSpec[]; woofiVenues?: readonly WoofiVenueSpec[]; dodoVenues?: readonly DodoVenueSpec[]; psmVenues?: readonly PsmVenueSpec[]; route?: UnifiedRoute; /** The token the next bridge carries (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
+export function buildSourceSwapStep(input: { chainId: number; tokenIn: string; amountIn: bigint; account: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues?: readonly SolidlyVenueSpec[]; woofiVenues?: readonly WoofiVenueSpec[]; dodoVenues?: readonly DodoVenueSpec[]; psmVenues?: readonly PsmVenueSpec[]; v4Venues?: readonly V4VenueSpec[]; route?: UnifiedRoute; /** The token the next bridge carries (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
   const token = input.bridgeToken ?? CCTP_V2_CHAINS[input.chainId]?.usdc;
   if (!token) throw new Error("CROSSCHAIN_BRIDGE_UNSUPPORTED");
   return buildSwapStep({ ...input, tokenOut: token, recipient: input.account, sender: input.account });
@@ -727,12 +752,12 @@ export function usdcMintedFromLogs(logs: ReadonlyArray<{ address: string; topics
  * Step 4 (skipped when tokenOut is USDC; then an empty step returns the amount unchanged): re-quotes
  * on the ACTUAL minted amount, re-applies slippage, builds and revalidates the swap into `recipient`.
  */
-export async function buildDestinationSwapStep(input: { chainId: number; tokenOut: string; mintedAmount: bigint; recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues?: readonly SolidlyVenueSpec[]; woofiVenues?: readonly WoofiVenueSpec[]; dodoVenues?: readonly DodoVenueSpec[]; psmVenues?: readonly PsmVenueSpec[]; /** The account that signs the swap; DODO is used only when it is also the recipient. */ sender?: string; route?: UnifiedRoute; /** The token the bridge delivered (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
+export async function buildDestinationSwapStep(input: { chainId: number; tokenOut: string; mintedAmount: bigint; recipient: string; slippageBps?: number; nowSeconds: number; readers: V2Readers; v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues?: readonly SolidlyVenueSpec[]; woofiVenues?: readonly WoofiVenueSpec[]; dodoVenues?: readonly DodoVenueSpec[]; psmVenues?: readonly PsmVenueSpec[]; v4Venues?: readonly V4VenueSpec[]; /** The account that signs the swap; DODO is used only when it is also the recipient. */ sender?: string; route?: UnifiedRoute; /** The token the bridge delivered (Across: WETH or USDC); default is the chain's CCTP USDC. */ bridgeToken?: string }): Promise<BuiltStep<SwapStepPlan>> {
   const bridged = input.bridgeToken ?? CCTP_V2_CHAINS[input.chainId]?.usdc;
   if (!bridged) throw new Error("CROSSCHAIN_BRIDGE_UNSUPPORTED");
   if (typeof input.mintedAmount !== "bigint" || input.mintedAmount <= 0n) bad();
   if (norm(input.tokenOut) === norm(bridged)) return { chainId: input.chainId, calls: [], expectedOut: input.mintedAmount, minOut: input.mintedAmount, plan: { kind: "none" } };
-  return buildSwapStep({ chainId: input.chainId, tokenIn: bridged, tokenOut: input.tokenOut, amountIn: input.mintedAmount, recipient: input.recipient, slippageBps: input.slippageBps, nowSeconds: input.nowSeconds, readers: input.readers, v2Markets: input.v2Markets, v3Venues: input.v3Venues, solidlyVenues: input.solidlyVenues, woofiVenues: input.woofiVenues, dodoVenues: input.dodoVenues, psmVenues: input.psmVenues, sender: input.sender, route: input.route });
+  return buildSwapStep({ chainId: input.chainId, tokenIn: bridged, tokenOut: input.tokenOut, amountIn: input.mintedAmount, recipient: input.recipient, slippageBps: input.slippageBps, nowSeconds: input.nowSeconds, readers: input.readers, v2Markets: input.v2Markets, v3Venues: input.v3Venues, solidlyVenues: input.solidlyVenues, woofiVenues: input.woofiVenues, dodoVenues: input.dodoVenues, psmVenues: input.psmVenues, v4Venues: input.v4Venues, sender: input.sender, route: input.route });
 }
 
 /**
@@ -769,7 +794,7 @@ export const mintRecipientFor = (request: Pick<CrosschainRequest, "toChainId" | 
 export const CROSSCHAIN_STATE_SCHEMA = "realdex.crosschain-state.v1";
 export type StepStatus = "pending" | "submitted" | "confirmed";
 /** Amounts are decimal strings so the whole state survives JSON.stringify unchanged. */
-export type CrosschainStateStep = { kind: CrosschainStepKind; chainId: number; status: StepStatus; approvalTxHash: string | null; txHash: string | null; amountIn: string | null; amountOut: string | null };
+export type CrosschainStateStep = { kind: CrosschainStepKind; chainId: number; status: StepStatus; approvalTxHash: string | null; /** The Permit2 allowance of a V4 swap, kept apart from the token approval; absent on every other step. */ permitTxHash?: string; txHash: string | null; amountIn: string | null; amountOut: string | null };
 export type CrosschainState = {
   schema: typeof CROSSCHAIN_STATE_SCHEMA;
   /** `nativeIn` is present (true) only when the user started from the native coin; states saved without it read as not native. */
@@ -800,7 +825,7 @@ export const nextCrosschainStep = (state: CrosschainState): { index: number; ste
   return index < 0 ? null : { index, step: state.steps[index] };
 };
 
-export type StepPatch = { status?: StepStatus; approvalTxHash?: string; txHash?: string; amountIn?: bigint; amountOut?: bigint; attestation?: { message: string; attestation: string; eventNonce: string }; across?: AcrossStateRecord };
+export type StepPatch = { status?: StepStatus; approvalTxHash?: string; permitTxHash?: string; txHash?: string; amountIn?: bigint; amountOut?: bigint; attestation?: { message: string; attestation: string; eventNonce: string }; across?: AcrossStateRecord };
 const HASH = /^0x[0-9a-f]{64}$/i, HEX = /^0x(?:[0-9a-f]{2})+$/i, DEC = /^(0|[1-9][0-9]*)$/;
 const STATUS_ORDER: Record<StepStatus, number> = { pending: 0, submitted: 1, confirmed: 2 };
 
@@ -818,6 +843,7 @@ export function advanceCrosschainState(state: CrosschainState, index: number, pa
   const next: CrosschainStateStep = { ...step };
   if (patch.status !== undefined) { if (STATUS_ORDER[patch.status] === undefined || STATUS_ORDER[patch.status] < STATUS_ORDER[step.status]) return fail(); next.status = patch.status; }
   if (patch.approvalTxHash !== undefined) { if (!HASH.test(patch.approvalTxHash)) return fail(); next.approvalTxHash = patch.approvalTxHash.toLowerCase(); }
+  if (patch.permitTxHash !== undefined) { if (!HASH.test(patch.permitTxHash)) return fail(); next.permitTxHash = patch.permitTxHash.toLowerCase(); }
   if (patch.txHash !== undefined) { if (!HASH.test(patch.txHash)) return fail(); next.txHash = patch.txHash.toLowerCase(); }
   if (patch.amountIn !== undefined) { if (patch.amountIn < 0n) return fail(); next.amountIn = patch.amountIn.toString(); }
   if (patch.amountOut !== undefined) { if (patch.amountOut < 0n) return fail(); next.amountOut = patch.amountOut.toString(); }
@@ -864,11 +890,13 @@ export function parseCrosschainState(input: unknown): CrosschainState {
   const kinds: readonly string[] = ["wrap", "swap", "psm-swap", "source-swap", "burn", "attestation", "mint", "destination-swap", "across-deposit", "across-fill"];
   let seenOpen = false;
   const steps = s.steps.map((raw): CrosschainStateStep => {
-    const o = obj(raw, ["kind", "chainId", "status", "approvalTxHash", "txHash", "amountIn", "amountOut"]);
+    const stepKeys = ["kind", "chainId", "status", "approvalTxHash", "txHash", "amountIn", "amountOut"];
+    const hasPermit = !!raw && typeof raw === "object" && "permitTxHash" in (raw as object);
+    const o = obj(raw, hasPermit ? [...stepKeys, "permitTxHash"] : stepKeys);
     if (typeof o.kind !== "string" || !kinds.includes(o.kind) || (o.status !== "pending" && o.status !== "submitted" && o.status !== "confirmed")) return fail();
     // Confirmed steps form a prefix; only the next step may be in flight.
     if (o.status !== "confirmed") { if (seenOpen && o.status !== "pending") fail(); seenOpen = true; } else if (seenOpen) fail();
-    return { kind: o.kind as CrosschainStepKind, chainId: int(o.chainId), status: o.status, approvalTxHash: hashOrNull(o.approvalTxHash), txHash: hashOrNull(o.txHash), amountIn: decOrNull(o.amountIn), amountOut: decOrNull(o.amountOut) };
+    return { kind: o.kind as CrosschainStepKind, chainId: int(o.chainId), status: o.status, approvalTxHash: hashOrNull(o.approvalTxHash), ...(hasPermit ? { permitTxHash: hashOrNull(o.permitTxHash) ?? fail() } : {}), txHash: hashOrNull(o.txHash), amountIn: decOrNull(o.amountIn), amountOut: decOrNull(o.amountOut) };
   });
   let attestation: CrosschainState["attestation"] = null;
   if (s.attestation !== null) {

@@ -15,6 +15,8 @@ import solidlyVenuesExample from "./solidly-venues.example.json";
 import { parseWoofiVenues } from "./woofi-route";
 import woofiVenuesExample from "./woofi-venues.example.json";
 import psmVenuesExample from "./psm-venues.example.json";
+import { parseV4Venues } from "./v4-route";
+import v4VenuesExample from "./v4-venues.example.json";
 
 // Live comparison against keyless aggregator quotes. Run only with BENCH=1 (it calls public hosts).
 // Every number is the quoted amount out before gas, for the same trade, read within a few seconds.
@@ -24,6 +26,13 @@ const WOOFI = process.env.BENCH_NO_WOOFI === "1" ? [] : parseWoofiVenues(woofiVe
 // BENCH_NO_PSM=1 leaves the Sky LitePSM out of the planner and the hints, for before/after runs.
 const PSM = process.env.BENCH_NO_PSM === "1" ? [] : parsePsmVenues(psmVenuesExample);
 const ME = "0x000000000000000000000000000000000000dEaD";
+// BENCH_NO_V4=1 leaves Uniswap V4 pools out of both searches, for before/after runs.
+const V4 = process.env.BENCH_NO_V4 === "1" ? [] : parseV4Venues(v4VenuesExample);
+// Public hosts are noisy, so every path also reports how many reads it asked for: "Reads" counts each agreed read (chain id, head, call), "Rpc" counts the JSON-RPC requests that left the machine.
+let reads = 0, rpcPosts = 0;
+const realFetch = globalThis.fetch;
+globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => { if (init?.method === "POST") rpcPosts++; return realFetch(input, init); }) as typeof fetch;
+const counted = (r: ReturnType<typeof liveV2Readers>): ReturnType<typeof liveV2Readers> => ({ ...r, chainId: (x) => { reads++; return r.chainId(x); }, head: (x) => { reads++; return r.head(x); }, call: (x, to, data, block) => { reads++; return r.call(x, to, data, block); } });
 // BENCH_NO_DODO=1 leaves DODO V2 pools out of both searches, for before/after runs.
 const DODO = process.env.BENCH_NO_DODO === "1" ? [] : parseDodoVenues(dodoVenuesExample);
 const N = NATIVE_TOKEN;
@@ -86,16 +95,16 @@ it.skipIf(process.env.BENCH !== "1")("compares RealDEX with keyless aggregators"
   for (const t of TRADES.filter((x) => !process.env.BENCH_ONLY || process.env.BENCH_ONLY.split("|").some((n) => x.name.includes(n)))) {
     const row: Record<string, unknown> = { trade: t.name };
     const dOut = await decimalsOf(t.chainId, t.tokenOut).catch(() => 18);
-    const take = async (name: string, f: () => Promise<bigint>) => { const t0 = Date.now(); try { row[name] = (await f()).toString(); } catch (err) { row[name] = "ERR " + String((err as Error).message).slice(0, 40); } row[name + "Ms"] = Date.now() - t0; };
+    const take = async (name: string, f: () => Promise<bigint>) => { const t0 = Date.now(), r0 = reads, p0 = rpcPosts; try { row[name] = (await f()).toString(); } catch (err) { row[name] = "ERR " + String((err as Error).message).slice(0, 40); } row[name + "Ms"] = Date.now() - t0; if (name.startsWith("realdex")) { row[name + "Reads"] = reads - r0; row[name + "Rpc"] = rpcPosts - p0; } };
     await take("realdexCross", async () => {
-      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, ...(process.env.BENCH_NO_SOLIDLY === "1" ? {} : { solidlyVenues: SOLIDLY }), woofiVenues: WOOFI, ...(DODO.length ? { dodoVenues: DODO } : {}), psmVenues: PSM, readers: liveV2Readers(), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints, hintParallel: process.env.BENCH_HINT === "parallel" });
+      const plan = await planCrosschain({ from: { chainId: t.chainId, token: t.tokenIn, amount: t.amountIn }, to: { chainId: t.chainId, token: t.tokenOut }, recipient: ME, account: ME, v2Markets: MARKETS, v3Venues: V3, ...(process.env.BENCH_NO_SOLIDLY === "1" ? {} : { solidlyVenues: SOLIDLY }), woofiVenues: WOOFI, ...(DODO.length ? { dodoVenues: DODO } : {}), psmVenues: PSM, ...(V4.length ? { v4Venues: V4 } : {}), readers: counted(liveV2Readers()), readGasPrice: liveGasPriceReader(), slippageBps: 50, nowSeconds: Math.floor(Date.now() / 1000), routeHints: hints, hintParallel: process.env.BENCH_HINT === "parallel" });
       const best = plan.candidates.map((c) => c.expectedOut).sort((a, b) => (a > b ? -1 : 1))[0];
       if (best === undefined) throw new Error(plan.rejections[0]?.code ?? "none");
       return best;
     });
     await take("realdexSwap", async () => {
       const tin = t.tokenIn === N ? W[t.chainId] : t.tokenIn;
-      const routes = await hintedRoute(hints, MARKETS, V3, tin, t.tokenOut, t.amountIn, liveV2Readers(), t.chainId, [], SOLIDLY, WOOFI, { parallel: process.env.BENCH_HINT === "parallel" }, DODO.length ? { venues: DODO, trader: ME } : undefined, PSM);
+      const routes = await hintedRoute(hints, MARKETS, V3, tin, t.tokenOut, t.amountIn, counted(liveV2Readers()), t.chainId, [], SOLIDLY, WOOFI, { parallel: process.env.BENCH_HINT === "parallel", v4Venues: V4 }, DODO.length ? { venues: DODO, trader: ME } : undefined, PSM);
       if (!routes.length) throw new Error("none");
       return routes[0].amountOut;
     });

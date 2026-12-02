@@ -364,6 +364,12 @@ describe("resumable state", () => {
     expect(nextCrosschainStep(state)!.step.kind).toBe("source-swap");
     const h = (n: number) => "0x" + n.toString(16).padStart(64, "0");
     state = advanceCrosschainState(state, 0, { status: "submitted", approvalTxHash: h(1), txHash: h(2) });
+    // A Permit2 hash (V4 swaps) is kept beside the token approval, never in its place, and survives a save and load.
+    const withPermit = advanceCrosschainState(state, 0, { permitTxHash: h(9) });
+    expect(withPermit.steps[0]).toMatchObject({ approvalTxHash: h(1), permitTxHash: h(9) });
+    expect(parseCrosschainState(JSON.stringify(withPermit))).toEqual(withPermit);
+    expect(() => advanceCrosschainState(state, 0, { permitTxHash: "0x12" })).toThrow("CROSSCHAIN_STATE_INVALID");
+    expect("permitTxHash" in state.steps[0]).toBe(false);
     state = advanceCrosschainState(state, 0, { status: "confirmed", amountIn: E18, amountOut: baseUsdcOut });
     state = advanceCrosschainState(state, 1, { status: "confirmed", txHash: h(3), approvalTxHash: h(4), amountIn: baseUsdcOut, amountOut: baseUsdcOut });
     state = advanceCrosschainState(state, 2, { attestation: { message: "0x" + "ab".repeat(4), attestation: "0x" + "cd".repeat(65), eventNonce: "0x01" }, status: "confirmed", amountOut: 1n });

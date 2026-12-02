@@ -16,6 +16,8 @@ import type { SolidlyVenueSpec } from "./solidly-route";
 import type { WoofiVenueSpec } from "./woofi-route";
 import type { DodoVenueSpec } from "./dodo-route";
 import type { PsmVenueSpec } from "./psm-route";
+import { decodeV4PermitAllowance, v4PermitAllowanceCall } from "./v4-route";
+import type { V4VenueSpec } from "./v4-route";
 
 // Executes a chosen crosschain candidate step by step and resumes from a saved CrosschainState.
 // The wallet is injected, so the RealDEX screen and the Hub wallet can both drive it. Before every
@@ -70,6 +72,8 @@ export type RunCrosschainInput = {
   dodoVenues?: readonly DodoVenueSpec[];
   /** Sky/Maker LitePSM venues the plan was searched with; a route that names one needs it here to be built. */
   psmVenues?: readonly PsmVenueSpec[];
+  /** Uniswap V4 venues the plan was searched with; a route that names one needs it here to be built. */
+  v4Venues?: readonly V4VenueSpec[];
   /** Circle's fee table; needed only by CCTP candidates. */
   fees?: CctpFees | (() => Promise<CctpFees>);
   /** Across candidates: how a fresh quote is read right before the deposit, and how long one run waits for the relayer (the deadline itself is chain time and ends the wait for good). */
@@ -114,6 +118,8 @@ export function receivedFromLogs(logs: readonly ReceiptLog[], token: string, hol
   return total;
 }
 
+/** Permit2 is at one address on every chain; V4 plans name no other. */
+const PERMIT2_ADDRESS = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
 const defaultSleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 export async function runCrosschain(input: RunCrosschainInput): Promise<CrosschainState> {
@@ -122,6 +128,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   const woofiVenues = input.woofiVenues ?? [];
   const dodoVenues = input.dodoVenues ?? [];
   const psmVenues = input.psmVenues ?? [];
+  const v4Venues = input.v4Venues ?? [];
   const sleep = input.sleep ?? defaultSleep;
   const pollMs = input.receiptPollMs ?? 3_000, timeoutMs = input.receiptTimeoutMs ?? 10 * 60_000;
   const req = plan.request;
@@ -139,7 +146,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
   const acr = candidate.kind === "across" ? candidate.stages.across ?? null : null;
   const aSrc = ACROSS_CHAINS[req.fromChainId], aDst = ACROSS_CHAINS[req.toChainId];
   const src: CctpV2Chain | undefined = CCTP_V2_CHAINS[req.fromChainId], dst: CctpV2Chain | undefined = CCTP_V2_CHAINS[req.toChainId];
-  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? ACROSS_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? solidlyVenues.find(v => v.chainId === chainId)?.rpcs ?? woofiVenues.find(v => v.chainId === chainId)?.rpcs ?? dodoVenues.find(v => v.chainId === chainId)?.rpcs ?? [];
+  const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? ACROSS_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? solidlyVenues.find(v => v.chainId === chainId)?.rpcs ?? woofiVenues.find(v => v.chainId === chainId)?.rpcs ?? dodoVenues.find(v => v.chainId === chainId)?.rpcs ?? v4Venues.find(v => v.chainId === chainId)?.rpcs ?? [];
   const slippageBps = req.slippageBps;
   let burnPlanInMemory: CctpBurnPlan | null = null;
 
@@ -167,6 +174,13 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
     const raw = await readers.call(rpcs, token, "0xdd62ed3e" + padAddr(req.account).slice(2) + padAddr(spender).slice(2), head);
     if (!/^0x[0-9a-f]{64}$/i.test(raw)) fail("CROSSCHAIN_ALLOWANCE_UNREADABLE");
     return BigInt(raw) >= amount;
+  };
+  /** Permit2's own allowance (V4): amount at least the need, and an expiry no earlier than the new one's. */
+  const permitCovers = async (chainId: number, token: string, spender: string, amount: bigint, expiration: number): Promise<boolean> => {
+    const rpcs = [...rpcsFor(chainId)];
+    const head = await readers.head(rpcs);
+    const a = decodeV4PermitAllowance(await readers.call(rpcs, PERMIT2_ADDRESS, v4PermitAllowanceCall(req.account, token, spender), head));
+    return a.amount >= amount && a.expiration >= expiration;
   };
   const firstIndex = (kind: string) => state.steps.findIndex(s => s.kind === kind);
 
@@ -215,27 +229,39 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
     if (!hash) {
       // An approval sent by an earlier run must settle before the allowance is read again.
       if (step.approvalTxHash) await waitReceipt(step.chainId, step.approvalTxHash, i, step.kind);
+      if (step.permitTxHash) await waitReceipt(step.chainId, step.permitTxHash, i, step.kind);
       const built = await buildFor(i);
       const calls = built.calls;
       let burnAmount: bigint | undefined;
       if (step.kind === "burn") burnAmount = BigInt(built.plan === undefined ? 0 : (built.plan as CctpBurnPlan).amount);
       if (step.kind === "across-deposit") burnAmount = (built.plan as AcrossDepositPlan).amount;
       if (calls.length === 0) fail("CROSSCHAIN_STATE_INVALID");
+      // A Permit2 allowance (V4 swaps only) is exact, goes to Permit2 itself, and moves no value.
+      if (built.permit && (step.kind === "wrap" || built.permit.value !== 0n || lc(built.permit.to) !== lc(PERMIT2_ADDRESS) || built.permit.amount <= 0n)) fail("CROSSCHAIN_STATE_INVALID");
       // Only the wrap call moves native value, and it moves exactly the requested amount.
       if (step.kind === "wrap" ? calls.length !== 1 || built.approval !== undefined || calls[0].value !== req.amountIn : calls.some(c => c.value !== 0n) || (built.approval !== undefined && built.approval.value !== 0n)) fail("CROSSCHAIN_STATE_INVALID");
       await ensureChain(step.chainId, i, step.kind);
       const needsApproval = built.approval ? !(await allowanceCovers(step.chainId, built.approval.token, built.approval.spender, built.approval.amount)) : false;
+      // The Permit2 allowance is only ever set to exactly the amount for this swap, until the plan's deadline; an existing one that already covers both is left as it is.
+      const needsPermit = built.permit ? !(await permitCovers(step.chainId, built.permit.token, built.permit.spender, built.permit.amount, built.permit.expiration)) : false;
       const strip = (c: StepCall): WalletCall => ({ to: c.to, data: c.data, value: c.value });
       await save(state);
-      if (needsApproval && wallet.sendBatch) {
+      if ((needsApproval || needsPermit) && wallet.sendBatch) {
         input.onStatus?.("approve", ctx);
-        hash = await wallet.sendBatch(step.chainId, [strip(built.approval!), ...calls.map(strip)]);
+        hash = await wallet.sendBatch(step.chainId, [...(needsApproval ? [strip(built.approval!)] : []), ...(needsPermit ? [strip(built.permit!)] : []), ...calls.map(strip)]);
       } else {
         if (needsApproval) {
           input.onStatus?.("approve", ctx);
           const approvalHash = await wallet.send(step.chainId, strip(built.approval!));
           await save(advanceCrosschainState(state, i, { approvalTxHash: approvalHash }));
           await waitReceipt(step.chainId, approvalHash, i, step.kind);
+          await save(state);
+        }
+        if (needsPermit) {
+          input.onStatus?.("approve", ctx);
+          const permitHash = await wallet.send(step.chainId, strip(built.permit!));
+          await save(advanceCrosschainState(state, i, { permitTxHash: permitHash }));
+          await waitReceipt(step.chainId, permitHash, i, step.kind);
           await save(state);
         }
         input.onStatus?.("send", ctx);
@@ -257,7 +283,7 @@ export async function runCrosschain(input: RunCrosschainInput): Promise<Crosscha
     const step = state.steps[i];
     const nowSeconds = await now();
     // `sender` is the account that signs every step; DODO's proxy pays its sender, so it is used only where the output goes to that account.
-    const common = { slippageBps, nowSeconds, readers, v2Markets, v3Venues, solidlyVenues, woofiVenues, dodoVenues, psmVenues, sender: req.account };
+    const common = { slippageBps, nowSeconds, readers, v2Markets, v3Venues, solidlyVenues, woofiVenues, dodoVenues, psmVenues, v4Venues, sender: req.account };
     switch (step.kind) {
       case "wrap": {
         // The wrapped token comes from the constant table only, never from the state or the plan.

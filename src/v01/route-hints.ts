@@ -5,6 +5,7 @@ import type { SolidlyVenueSpec } from "./solidly-route";
 import type { WoofiVenueSpec } from "./woofi-route";
 import type { DodoSearch, DodoVenueSpec } from "./dodo-route";
 import type { PsmVenueSpec } from "./psm-route";
+import { v4PoolId, v4PoolKey, type V4PoolKey, type V4VenueSpec } from "./v4-route";
 
 /**
  * Which listed venues and middle tokens an outside route finder would use for a swap. A hint only
@@ -26,6 +27,13 @@ export type RouteHint = {
   dodoVenueIds?: string[]; dodoPools?: string[];
   /** PSM venues the outside finder routed through (Sky/Maker LitePSM); omitted when it named none. */
   psmVenueIds?: string[];
+  /** Uniswap V4 venues the finder routed through; omitted when it named none. */
+  v4VenueIds?: string[];
+  /**
+   * The pool keys of the finder's V4 swaps. A pointer only: each is hashed against the pool id the finder gave, must pass the
+   * venue's hook rule and is checked against the PoolManager's state before it is quoted. Never read as a price or a route.
+   */
+  v4Keys?: V4PoolKey[];
   /**
    * Whether the finder's route used one of our Slipstream venue ids. Only an explicit false lets the narrowed search
    * leave the later Slipstream deployments unread; absent means unknown and they are read.
@@ -39,7 +47,7 @@ export type RouteHint = {
 };
 export type RouteHintQuery = {
   chainId: number; tokenIn: string; tokenOut: string; amountIn: bigint;
-  v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues: readonly SolidlyVenueSpec[]; woofiVenues?: readonly WoofiVenueSpec[]; dodoVenues?: readonly DodoVenueSpec[]; psmVenues?: readonly PsmVenueSpec[];
+  v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues: readonly SolidlyVenueSpec[]; woofiVenues?: readonly WoofiVenueSpec[]; dodoVenues?: readonly DodoVenueSpec[]; psmVenues?: readonly PsmVenueSpec[]; v4Venues?: readonly V4VenueSpec[];
 };
 /** Returns null when it has no usable hint; the caller then searches every listed route. */
 export type RouteHintReader = (query: RouteHintQuery) => Promise<RouteHint | null>;
@@ -71,6 +79,11 @@ const DODO_SOURCES = ["dodo-dpp", "dodo-dsp", "dodo-dvm"];
 // Kyber's id for the Sky/Maker LitePSM, seen in its real routes for USDC to DAI (pool 0xf6e72d...) and for USDC to USDS (the USDS wrapper
 // 0xa188ee...): both come back as "lite-psm", and we build both. Its other ids ("maker-psm", "usds-lite-psm", "dai-usds") are not mapped.
 const PSM_SOURCES = ["lite-psm"];
+// Kyber's ids for Uniswap V4 pools: "uniswap-v4" (plain pools) and "uniswap-v4-stable-stable" (its stable-pair pools, which are
+// usually hooked and so are refused here unless the venue lists the hook). Both are valid includedSources values (checked 2026-12-03);
+// the route's poolExtra carries router, manager, fee, tickSpacing and hookAddress.
+const V4_SOURCES = ["uniswap-v4", "uniswap-v4-stable-stable"];
+const MAX_V4_KEYS = 8;
 const sourceOf = (table: [RegExp, string][], id: string) => table.find(([re]) => re.test(id))?.[1] ?? null;
 
 export const KYBER_HINT_TIMEOUT_MS = 2_500;
@@ -99,8 +112,9 @@ export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https:/
     for (const v of solidly) for (const [re, names] of SOLIDLY_SOURCES) if (re.test(v.id)) for (const s of names) solidlyOf.set(s, [...(solidlyOf.get(s) ?? []), v.id]);
     const woofi = (q.woofiVenues ?? []).filter(v => v.chainId === q.chainId);
     const dodoIds = (q.dodoVenues ?? []).filter(v => v.chainId === q.chainId).map(v => v.id);
+    const v4 = (q.v4Venues ?? []).filter(v => v.chainId === q.chainId);
     const psmIds = (q.psmVenues ?? []).filter(v => v.chainId === q.chainId).map(v => v.id);
-    const sources = [...v3Of.keys(), ...v2Names, ...solidlyOf.keys(), ...(woofi.length ? [WOOFI_SOURCE] : []), ...(dodoIds.length ? DODO_SOURCES : []), ...(psmIds.length ? PSM_SOURCES : [])];
+    const sources = [...v3Of.keys(), ...v2Names, ...solidlyOf.keys(), ...(woofi.length ? [WOOFI_SOURCE] : []), ...(dodoIds.length ? DODO_SOURCES : []), ...(psmIds.length ? PSM_SOURCES : []), ...(v4.length ? V4_SOURCES : [])];
     if (!sources.length) return null;
     const url = `${base}/${slug}/api/v1/routes?tokenIn=${a}&tokenOut=${b}&amountIn=${q.amountIn.toString()}&includedSources=${sources.join(",")}`;
     const controller = new AbortController();
@@ -121,7 +135,7 @@ export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https:/
     for (const path of route) {
       if (!Array.isArray(path) || path.length === 0 || path.length > 4) return null;
       for (const swap of path as unknown[]) {
-        const s = swap as { exchange?: unknown; tokenIn?: unknown; tokenOut?: unknown; pool?: unknown };
+        const s = swap as { exchange?: unknown; tokenIn?: unknown; tokenOut?: unknown; pool?: unknown; poolExtra?: unknown };
         if (typeof s.exchange !== "string" || typeof s.tokenIn !== "string" || typeof s.tokenOut !== "string") return null;
         const tIn = norm(s.tokenIn), tOut = norm(s.tokenOut);
         if (!ADDRESS.test(tIn) || !ADDRESS.test(tOut)) return null;
@@ -129,6 +143,19 @@ export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https:/
         if (v3Of.has(s.exchange)) { for (const id of v3Of.get(s.exchange)!) if (!hint.v3VenueIds.includes(id)) hint.v3VenueIds.push(id); }
         else if (solidlyOf.has(s.exchange)) { if (/-cl$|slipstream/.test(s.exchange)) { hint.clNamed = true; const pool = typeof s.pool === "string" ? norm(s.pool) : ""; if (ADDRESS.test(pool) && !hint.clPools!.includes(pool) && hint.clPools!.length < MAX_CL_POOLS) hint.clPools!.push(pool); } for (const id of solidlyOf.get(s.exchange)!) if (!hint.solidlyVenueIds.includes(id)) hint.solidlyVenueIds.push(id); }
         else if (s.exchange === WOOFI_SOURCE && woofi.length) { hint.woofiVenueIds ??= []; for (const v of woofi) if (!hint.woofiVenueIds.includes(v.id)) hint.woofiVenueIds.push(v.id); }
+        else if (v4.length && V4_SOURCES.includes(s.exchange)) {
+          const extra = (s.poolExtra ?? {}) as { manager?: unknown; router?: unknown; fee?: unknown; tickSpacing?: unknown; hookAddress?: unknown };
+          const manager = typeof extra.manager === "string" ? norm(extra.manager) : "", router = typeof extra.router === "string" ? norm(extra.router) : "";
+          const venue = v4.find(v => v.poolManager === manager && v.universalRouter === router);
+          if (!venue) return null;
+          hint.v4VenueIds ??= []; hint.v4Keys ??= [];
+          if (!hint.v4VenueIds.includes(venue.id)) hint.v4VenueIds.push(venue.id);
+          // The key is rebuilt from the finder's fields and must hash to the pool id it named; anything else is dropped.
+          try {
+            const key = v4PoolKey(tIn, tOut, Number(extra.fee), Number(extra.tickSpacing), typeof extra.hookAddress === "string" ? extra.hookAddress : "");
+            if (typeof s.pool === "string" && norm(s.pool) === v4PoolId(key) && hint.v4Keys.length < MAX_V4_KEYS && !hint.v4Keys.some(k => v4PoolId(k) === norm(s.pool as string))) hint.v4Keys.push(key);
+          } catch { /* a key that cannot be rebuilt is not used */ }
+        }
         else if (psmIds.length && PSM_SOURCES.includes(s.exchange)) { hint.psmVenueIds = hint.psmVenueIds ?? []; for (const id of psmIds) if (!hint.psmVenueIds.includes(id)) hint.psmVenueIds.push(id); }
         else if (v2Names.has(s.exchange)) hint.v2 = true;
         else if (dodoIds.length && DODO_SOURCES.includes(s.exchange)) {
@@ -195,14 +222,15 @@ function sharedReads(readers: V2Readers): V2Readers {
  * on-chain proof and amounts: the finder's figure only decides whether to look wider. With `parallel` the whole-list
  * search starts at the same time as the narrowed one and is simply left unused when the narrowed answer stands.
  */
-export async function hintedRoute(hints: RouteHintReader, v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], woofiVenues: readonly WoofiVenueSpec[] = [], options: { parallel?: boolean } = {}, dodo?: DodoSearch, psmVenues: readonly PsmVenueSpec[] = []): Promise<UnifiedRoute[]> {
+export async function hintedRoute(hints: RouteHintReader, v2Markets: readonly V2MarketSpec[], v3Venues: readonly V3VenueSpec[], tokenIn: string, tokenOut: string, amountIn: bigint, readers: V2Readers, chainId: number, extraIntermediates: readonly string[] = [], solidlyVenues: readonly SolidlyVenueSpec[] = [], woofiVenues: readonly WoofiVenueSpec[] = [], options: { parallel?: boolean; v4Venues?: readonly V4VenueSpec[] } = {}, dodo?: DodoSearch, psmVenues: readonly PsmVenueSpec[] = []): Promise<UnifiedRoute[]> {
+  const v4All = options.v4Venues ?? [];
   let hint: RouteHint | null = null;
-  try { hint = await hints({ chainId, tokenIn, tokenOut, amountIn, v2Markets, v3Venues, solidlyVenues, woofiVenues, ...(dodo ? { dodoVenues: dodo.venues } : {}), ...(psmVenues.length ? { psmVenues } : {}) }); } catch { hint = null; }
-  if (!hint) return bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, readers, chainId, extraIntermediates, solidlyVenues, false, woofiVenues, dodo, psmVenues);
+  try { hint = await hints({ chainId, tokenIn, tokenOut, amountIn, v2Markets, v3Venues, solidlyVenues, woofiVenues, ...(dodo ? { dodoVenues: dodo.venues } : {}), ...(psmVenues.length ? { psmVenues } : {}), ...(v4All.length ? { v4Venues: v4All } : {}) }); } catch { hint = null; }
+  if (!hint) return bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, readers, chainId, extraIntermediates, solidlyVenues, false, woofiVenues, dodo, psmVenues, v4All);
   // The narrowed and the whole search share one head block and one answer per identical read, so a widening
   // repeats nothing the narrowed search already agreed on. A failed read is forgotten, so a retry reads it again.
   const shared = sharedReads(readers);
-  const whole = () => bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, shared, chainId, extraIntermediates, solidlyVenues, false, woofiVenues, dodo, psmVenues);
+  const whole = () => bestRoute(v2Markets, v3Venues, tokenIn, tokenOut, amountIn, shared, chainId, extraIntermediates, solidlyVenues, false, woofiVenues, dodo, psmVenues, v4All, hint.v4Keys ?? []);
   const v3 = v3Venues.filter(v => v.chainId === chainId && hint!.v3VenueIds.includes(v.id));
   const v2 = hint.v2 ? v2Markets : [];
   // A finder route that touched no Slipstream venue of ours cannot be a route through a later deployment, so those
@@ -213,9 +241,10 @@ export async function hintedRoute(hints: RouteHintReader, v2Markets: readonly V2
   const dodoHinted = dodo && hint.dodoPools?.length ? { venues: dodo.venues.filter(v => v.chainId === chainId && (hint!.dodoVenueIds ?? []).includes(v.id)), trader: dodo.trader, pools: hint.dodoPools } : undefined;
   // A PSM venue costs no read unless the pair is its own (USDC with DAI or USDS), so every listed one stays in the narrowed search: the finder's route need not name it for it to win.
   const psm = psmVenues.filter(v => v.chainId === chainId);
+  const v4 = v4All.filter(v => v.chainId === chainId && (hint!.v4VenueIds ?? []).includes(v.id));
   const speculative = options.parallel ? whole() : null;
   speculative?.catch(() => undefined);
-  const narrowed = await bestRoute(v2, v3, tokenIn, tokenOut, amountIn, shared, chainId, hint.intermediates, solidly, true, woofi, dodoHinted, psm);
+  const narrowed = await bestRoute(v2, v3, tokenIn, tokenOut, amountIn, shared, chainId, hint.intermediates, solidly, true, woofi, dodoHinted, psm, v4, hint.v4Keys ?? []);
   const behind = hint.quotedOut !== undefined && narrowed.length > 0 && narrowed[0].amountOut * 10_000n < hint.quotedOut * (10_000n - WIDEN_BELOW_HINT_BPS);
   if (narrowed.length && !behind) return narrowed;
   const all = await (speculative ?? whole());
