@@ -42,7 +42,18 @@ const KYBER: Record<number, string> = { 1: "ethereum", 10: "optimism", 137: "pol
 const KN = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
 const asK = (t: string) => (t === N ? KN : t);
 const get = async (url: string, init?: RequestInit) => { const r = await fetch(url, { ...init, signal: AbortSignal.timeout(20_000) }); if (!r.ok) throw new Error(String(r.status)); return r.json() as Promise<any>; };
+// Private market makers (RFQ, proprietary AMMs): their prices come signed off chain, which RealDEX does not use.
+// "kyberPublic" asks Kyber for public pools only, the like-for-like comparison.
+const PRIVATE = /prop|pmm|rfq|hanji|native|bebop|lunarbase|hashflow|clipper|swaap|kyber-pmm|limit-order|dexalot|tokka|mx-trading|om|0x-v2|1inch-v2/i;
+let sourceCache: Record<number, string[]> = {};
+const publicSources = async (chainId: number): Promise<string[]> => {
+  if (sourceCache[chainId]) return sourceCache[chainId];
+  const ids: string[] = [];
+  for (let page = 1; page <= 5; page++) { const j = await get(`https://ks-setting.kyberswap.com/api/v1/dexes?chain=${KYBER[chainId]}&isEnabled=true&pageSize=100&page=${page}`); const list = (j.data?.dexes ?? []).map((d: any) => d.dexId as string); if (!list.length) break; ids.push(...list); }
+  return (sourceCache[chainId] = ids.filter((id) => !PRIVATE.test(id)));
+};
 const quotes = {
+  kyberPublic: async (t: Trade) => BigInt((await get(`https://aggregator-api.kyberswap.com/${KYBER[t.chainId]}/api/v1/routes?tokenIn=${asK(t.tokenIn)}&tokenOut=${t.tokenOut}&amountIn=${t.amountIn}&includedSources=${(await publicSources(t.chainId)).join(",")}`)).data.routeSummary.amountOut),
   kyber: async (t: Trade) => BigInt((await get(`https://aggregator-api.kyberswap.com/${KYBER[t.chainId]}/api/v1/routes?tokenIn=${asK(t.tokenIn)}&tokenOut=${t.tokenOut}&amountIn=${t.amountIn}`)).data.routeSummary.amountOut),
   paraswap: async (t: Trade, dOut: number) => BigInt((await get(`https://api.paraswap.io/prices?srcToken=${asK(t.tokenIn)}&destToken=${t.tokenOut}&amount=${t.amountIn}&srcDecimals=${t.dIn}&destDecimals=${dOut}&network=${t.chainId}&side=SELL&version=6.2`)).priceRoute.destAmount),
   lifi: async (t: Trade) => BigInt((await get(`https://li.quest/v1/quote?fromChain=${t.chainId}&toChain=${t.chainId}&fromToken=${t.tokenIn === N ? "0x0000000000000000000000000000000000000000" : t.tokenIn}&toToken=${t.tokenOut}&fromAmount=${t.amountIn}&fromAddress=${ME}`)).estimate.toAmount),
@@ -75,11 +86,14 @@ it.skipIf(process.env.BENCH !== "1")("compares RealDEX with keyless aggregators"
       return routes[0].amountOut;
     });
     await take("kyber", () => quotes.kyber(t));
+    await take("kyberPublic", () => quotes.kyberPublic(t));
     await take("paraswap", () => quotes.paraswap(t, dOut));
     await take("lifi", () => quotes.lifi(t));
     const ours = [row.realdexCross, row.realdexSwap].filter((v): v is string => typeof v === "string" && !v.startsWith("ERR")).map(BigInt).sort((a, b) => (a > b ? -1 : 1))[0];
     const theirs = (["kyber", "paraswap", "lifi"] as const).map((k) => row[k]).filter((v): v is string => typeof v === "string" && !v.startsWith("ERR")).map(BigInt).sort((a, b) => (a > b ? -1 : 1))[0];
     row.gapBps = ours !== undefined && theirs !== undefined ? bps(ours, theirs) : null;
+    const pub = typeof row.kyberPublic === "string" && !row.kyberPublic.startsWith("ERR") ? BigInt(row.kyberPublic) : undefined;
+    row.gapPublicBps = ours !== undefined && pub !== undefined ? bps(ours, pub) : null;
     rows.push(row);
     console.log("ROW", JSON.stringify(row));
   }
