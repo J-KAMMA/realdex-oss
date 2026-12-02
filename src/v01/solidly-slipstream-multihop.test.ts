@@ -26,7 +26,7 @@ type SimCl = { a: string; b: string; ts: number; liquidity: bigint; rate: [bigin
 type Sim = { cl: SimCl[]; listed: number[]; pathDelta: bigint; poolOffset: number; diverge: boolean; quoteDelta: bigint };
 const clAddr = (i: number, offset: number) => "0x" + (0x3000 + i + offset).toString(16).padStart(40, "0");
 
-function sim(cl: SimCl[], over: Partial<Sim> = {}) {
+function sim(cl: SimCl[], over: Partial<Sim> = {}, dep: { factory: string; quoter: string; swapRouter: string } = slip) {
   const s: Sim = { cl, listed: [1, 50, 100, 200, 2000], pathDelta: 0n, poolOffset: 0, diverge: false, quoteDelta: 0n, ...over };
   const find = (a: string, b: string, ts: number) => s.cl.findIndex(p => p.ts === ts && ((lc(p.a) === lc(a) && lc(p.b) === lc(b)) || (lc(p.a) === lc(b) && lc(p.b) === lc(a))));
   const out = (i: number, tokenIn: string, amount: bigint) => { const p = s.cl[i]; return lc(tokenIn) === lc(p.a) ? amount * p.rate[0] / p.rate[1] : amount * p.rate[1] / p.rate[0]; };
@@ -36,15 +36,15 @@ function sim(cl: SimCl[], over: Partial<Sim> = {}) {
     call: async (_rpcs, to, data) => {
       const t = lc(to);
       if (s.diverge) throw new Error("V01_PRICE_RPC_DIVERGENCE");
-      if (t === lc(slip.factory)) {
+      if (t === lc(dep.factory)) {
         if (data === CLF.encodeFunctionData("tickSpacings")) return CLF.encodeFunctionResult("tickSpacings", [s.listed]).toLowerCase();
         const [a, b, ts] = CLF.decodeFunctionData("getPool", data);
         const i = find(a, b, Number(ts));
         return "0x" + pad(i < 0 ? "0x" + "0".repeat(40) : clAddr(i, s.poolOffset));
       }
-      if (t === lc(slip.swapRouter) && data === CLR.encodeFunctionData("factory")) return "0x" + pad(slip.factory);
-      if (t === lc(slip.quoter)) {
-        if (data === CLQ.encodeFunctionData("factory")) return "0x" + pad(slip.factory);
+      if (t === lc(dep.swapRouter) && data === CLR.encodeFunctionData("factory")) return "0x" + pad(dep.factory);
+      if (t === lc(dep.quoter)) {
+        if (data === CLQ.encodeFunctionData("factory")) return "0x" + pad(dep.factory);
         if (data.startsWith(CLQ.getFunction("quoteExactInputSingle")!.selector)) {
           const q = CLQ.parseTransaction({ data })!.args[0];
           const i = find(q.tokenIn, q.tokenOut, Number(q.tickSpacing));
@@ -69,7 +69,7 @@ function sim(cl: SimCl[], over: Partial<Sim> = {}) {
         const [lo, hi] = BigInt(p.a) < BigInt(p.b) ? [p.a, p.b] : [p.b, p.a];
         if (data === CLP.encodeFunctionData("token0")) return "0x" + pad(lo);
         if (data === CLP.encodeFunctionData("token1")) return "0x" + pad(hi);
-        if (data === CLP.encodeFunctionData("factory")) return "0x" + pad(slip.factory);
+        if (data === CLP.encodeFunctionData("factory")) return "0x" + pad(dep.factory);
         if (data === CLP.encodeFunctionData("tickSpacing")) return "0x" + pad(BigInt(p.ts));
         if (data === CLP.encodeFunctionData("liquidity")) return "0x" + pad(p.liquidity);
         if (data === CLP.encodeFunctionData("fee")) return "0x" + pad(500n);
@@ -148,6 +148,31 @@ describe("Slipstream two-hop quotes", () => {
     const list = await quoteSolidlyVenues([venue], WETH, USDC, amountIn, [X], sim(pools(), { pathDelta: 1n }).readers);
     expect(list.some(q => q.hops === 2 && q.legs.every(l => l.tickSpacing !== undefined))).toBe(false);
     expect(await quoteSolidlyVenues([venue], WETH, USDC, amountIn, [X], sim(pools(), { diverge: true }).readers)).toEqual([]);
+  });
+});
+
+describe("Slipstream two-hop on a later deployment (slipstreamMore)", () => {
+  const more = venue.slipstreamMore![0];
+  const mleg = (from: string, to: string, tickSpacing: number): SolidlyLeg => ({ from, to, stable: false, factory: more.factory, tickSpacing });
+  const hop = () => [mleg(WETH, X, 100), mleg(X, USDC, 2000)];
+  it("quotes, plans and checks a path inside the later deployment, approving and sending to that deployment's router only", async () => {
+    const { readers } = sim(pools(), {}, more);                      // only the later deployment answers; the first one reverts
+    const list = await quoteSolidlyVenues([venue], WETH, USDC, amountIn, [X], readers);
+    const q = list.find(r => r.hops === 2 && r.legs.every(l => l.tickSpacing !== undefined))!;
+    expect(q.id).toBe(`solidly:base-aerodrome:cl100#${more.factory.slice(2, 8).toLowerCase()}-cl2000#${more.factory.slice(2, 8).toLowerCase()}@cdcdcd`);
+    expect(q.legs.every(l => lc(l.factory) === lc(more.factory))).toBe(true);
+    const plan = await buildSolidlySwapPlan({ venue, routes: hop(), amountIn, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers });
+    expect(plan.swap.to).toBe(more.swapRouter.toLowerCase());
+    expect(plan.approval.spender).toBe(more.swapRouter.toLowerCase());
+    expect(plan.approval.amount).toBe(amountIn);
+    expect(CLR.parseTransaction({ data: plan.swap.data })!.args[0].path).toBe(encodeSlipstreamPath(hop()));
+    await revalidateSolidlySwapPlan(plan, readers, NOW);
+  });
+  it("refuses a path that spans two deployments or names an unlisted factory", async () => {
+    const { readers } = sim(pools(), {}, more);
+    const bad = "SOLIDLY_ROUTE_INVALID";
+    await expect(buildSolidlySwapPlan({ venue, routes: [mleg(WETH, X, 100), cl(X, USDC, 2000)], amountIn, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers })).rejects.toThrow(bad);
+    await expect(buildSolidlySwapPlan({ venue, routes: [{ ...mleg(WETH, X, 100), factory: "0x" + "77".repeat(20) }, { ...mleg(X, USDC, 2000), factory: "0x" + "77".repeat(20) }], amountIn, slippageBps: 50, recipient: RECIPIENT, nowSeconds: NOW, readers })).rejects.toThrow(bad);
   });
 });
 

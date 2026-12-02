@@ -84,6 +84,9 @@ describe("BRETT -> USDC through the cross-chain planner and runner, Slipstream t
     expect(chosen).toBeDefined();
     const route = chosen!.sourceRoute!;
     if (route.planner.kind !== "solidly") throw new Error("kind");
+    // The deployment (factory) the planned path lives in names its own SwapRouter; the run must use that one.
+    const deployment = [slipstream, ...(solidlyVenues[0].slipstreamMore ?? [])].find(d => d.factory.toLowerCase() === route.planner.routes[0].factory.toLowerCase())!;
+    const router = deployment.swapRouter;
     const others = plan.candidates.filter(c => !isClHop(c)).map(c => c.expectedOut);
     console.log("SLIPSTREAM-TWOHOP", JSON.stringify({ leads: plan.candidates[0] === chosen, route: route.id, expectedOut: chosen!.expectedOut.toString(), bestOther: others.length ? others.sort((a, b) => (a > b ? -1 : 1))[0].toString() : null }));
     expect(chosen!.steps.map(s => s.kind)).toEqual(["swap"]);
@@ -110,9 +113,9 @@ describe("BRETT -> USDC through the cross-chain planner and runner, Slipstream t
     });
     expect(final.steps.every(s => s.status === "confirmed")).toBe(true);
     // Approve exactly amountIn to the Slipstream router, then one exactInput on that router.
-    expect(sent.map(c => c.to.toLowerCase())).toEqual([BRETT.toLowerCase(), slipstream.swapRouter.toLowerCase()]);
+    expect(sent.map(c => c.to.toLowerCase())).toEqual([BRETT.toLowerCase(), router.toLowerCase()]);
     expect(sent[0].data.slice(0, 10)).toBe("0x095ea7b3");
-    expect("0x" + sent[0].data.slice(34, 74)).toBe(slipstream.swapRouter.toLowerCase());
+    expect("0x" + sent[0].data.slice(34, 74)).toBe(router.toLowerCase());
     expect(BigInt("0x" + sent[0].data.slice(-64))).toBe(amountIn);
     expect(sent[1].data.slice(0, 10)).toBe("0xc04b8d59");
     // The runner re-quotes just before signing and may pick a different spacing than the plan listed (a fork read can fail at plan time),
@@ -125,7 +128,7 @@ describe("BRETT -> USDC through the cross-chain planner and runner, Slipstream t
     expect(BigInt(sentPath.amountIn)).toBe(amountIn);
     console.log("SLIPSTREAM-TWOHOP-SENT-PATH", hex);
     expect(sent[1].value).toBe(0n);
-    expect(await view(BRETT, ERC20.encodeFunctionData("allowance", [account, slipstream.swapRouter]))).toBe(0n);
+    expect(await view(BRETT, ERC20.encodeFunctionData("allowance", [account, router]))).toBe(0n);
     expect(await view(BRETT, ERC20.encodeFunctionData("balanceOf", [account]))).toBe(0n);
     const got = await view(BASE.usdc, ERC20.encodeFunctionData("balanceOf", [recipient]));
     const reported = final.steps.map(s => s.amountOut).filter((v): v is string => typeof v === "string").map(BigInt).pop();
