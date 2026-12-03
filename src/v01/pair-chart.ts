@@ -25,7 +25,7 @@ import v4VenuesExample from "./v4-venues.example.json";
 export type ChartToken = { address: string; decimals: number };
 export type ChartPool = { chainId: number; address: string; token0: string; token1: string; fee: number; venue: string };
 export type ChartCandle = { time: number; open: number; high: number; low: number; close: number; volume: number };
-export type PairChart = { pool: ChartPool; candles: ChartCandle[]; intervalSeconds: number; fromTime: number; toTime: number; lastPrice: number | null; trades: number; /** "trades" = OHLC from Swap events; "oracle" = interval averages from the pool's observe(). */ source: "trades" | "oracle" };
+export type PairChart = { pool: ChartPool; candles: ChartCandle[]; intervalSeconds: number; fromTime: number; toTime: number; lastPrice: number | null; trades: number; /** Minute-gaps in the stored history (blocks that could not be read between two visits); 0 without a store. */ gaps: number; /** True when this read was merged into the store and saved. */ stored: boolean; /** "trades" = OHLC from Swap events; "oracle" = interval averages from the pool's observe(). */ source: "trades" | "oracle" };
 
 export const V3_SWAP_TOPIC = id("Swap(address,address,int256,int256,uint160,uint128,int24)");
 export const CHART_INTERVALS = [60, 300, 900, 3600, 14400, 86400] as const;
@@ -125,6 +125,139 @@ function tradeFromV3Log(log: RawLog, pool: ChartPool, base: ChartToken, quote: C
   return { time, price, volume };
 }
 
+// ---- Device history -------------------------------------------------------------------------
+
+/** Where a page keeps chart history between visits (for example a wrapper around IndexedDB or localStorage). */
+export type ChartStore = { get(key: string): Promise<string | null>; set(key: string, text: string): Promise<void>; keys?(): Promise<string[]>; delete?(key: string): Promise<void> };
+/** [minuteStart, open, high, low, close, volume0]: price in token1 per token0 (human units), volume in token0. */
+type Bucket = [number, number, number, number, number, number];
+type ChartRecord = { v: 1; head: number; headTime: number; writtenAt: number; buckets: Bucket[]; gaps: [number, number][] };
+export const CHART_KEY_PREFIX = "chart.v1:";
+export const CHART_RETENTION_SECONDS = 7 * 86_400;
+const MAX_BUCKETS = CHART_RETENTION_SECONDS / 60 + 120, MAX_GAPS = 500;
+const chartKey = (pool: ChartPool) => CHART_KEY_PREFIX + pool.chainId + ":" + pool.address;
+const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** Strict load: anything that is not exactly a version-1 record is treated as no record. */
+export function parseChartRecord(text: string | null): ChartRecord | null {
+  if (typeof text !== "string") return null;
+  try {
+    const r = JSON.parse(text) as Record<string, unknown>;
+    if (!r || typeof r !== "object" || Array.isArray(r) || r.v !== 1) return null;
+    const keys = Object.keys(r);
+    if (keys.length !== 6 || ["v", "head", "headTime", "writtenAt", "buckets", "gaps"].some(k => !keys.includes(k))) return null;
+    if (!Number.isSafeInteger(r.head) || (r.head as number) < 0 || !Number.isSafeInteger(r.headTime) || (r.headTime as number) <= 0 || !num(r.writtenAt)) return null;
+    if (!Array.isArray(r.buckets) || r.buckets.length > MAX_BUCKETS || !Array.isArray(r.gaps) || r.gaps.length > MAX_GAPS) return null;
+    let last = -1;
+    for (const b of r.buckets as unknown[]) {
+      if (!Array.isArray(b) || b.length !== 6 || !b.every(num)) return null;
+      const [t, o, h, l, c, vol] = b as number[];
+      if (!Number.isInteger(t) || t % 60 !== 0 || t <= last || o <= 0 || h <= 0 || l <= 0 || c <= 0 || h < l || h < o || h < c || l > o || l > c || vol < 0) return null;
+      last = t;
+    }
+    for (const g of r.gaps as unknown[]) if (!Array.isArray(g) || g.length !== 2 || !Number.isInteger(g[0]) || !Number.isInteger(g[1]) || g[0] > g[1]) return null;
+    return r as unknown as ChartRecord;
+  } catch { return null; }
+}
+
+/** Deletes the least recently written chart records beyond `keep`. A no-op when the store cannot list or delete. */
+export async function pruneChartStore(store: ChartStore, keep = 8): Promise<number> {
+  if (!store.keys || !store.delete) return 0;
+  const keys = (await store.keys()).filter(k => k.startsWith(CHART_KEY_PREFIX));
+  const rows = await Promise.all(keys.map(async key => {
+    let at = 0;
+    try { at = parseChartRecord(await store.get(key))?.writtenAt ?? 0; } catch { /* unreadable: oldest */ }
+    return { key, at };
+  }));
+  rows.sort((a, b) => b.at - a.at);
+  const drop = rows.slice(Math.max(0, keep));
+  for (const row of drop) await store.delete(row.key);
+  return drop.length;
+}
+
+type PoolTrade = { time: number; price: number; volume0: number };
+/** One V3 Swap log in the pool's own orientation: token1 per token0 and token0 volume (human units). */
+function poolTradeFromLog(log: RawLog, dec0: number, dec1: number, time: number): PoolTrade | null {
+  if (log.removed || log.topics?.[0]?.toLowerCase() !== V3_SWAP_TOPIC || log.topics.length !== 3 || !/^0x[0-9a-f]{320}$/i.test(log.data)) return null;
+  const sqrtPrice = wordAt(log.data, 2);
+  if (sqrtPrice >= 1n << 160n) return null;
+  const price = fromRaw(rawPrice(sqrtPrice), true, dec0, dec1);
+  if (price === null) return null;
+  const amount0 = BigInt.asIntN(256, wordAt(log.data, 0));
+  return { time, price, volume0: Number(amount0 < 0n ? -amount0 : amount0) / 10 ** dec0 };
+}
+
+/** Folds new trades into the minute buckets. New blocks are strictly newer than the stored head, so a trade only adds to its minute. */
+export function mergeTrades(buckets: readonly Bucket[], trades: readonly PoolTrade[]): Bucket[] {
+  const byMinute = new Map<number, Bucket>(buckets.map(b => [b[0], [...b] as Bucket]));
+  for (const t of trades) {
+    const minute = Math.floor(t.time / 60) * 60;
+    const b = byMinute.get(minute);
+    if (b) { b[2] = Math.max(b[2], t.price); b[3] = Math.min(b[3], t.price); b[4] = t.price; b[5] += t.volume0; }
+    else byMinute.set(minute, [minute, t.price, t.price, t.price, t.price, t.volume0]);
+  }
+  return [...byMinute.values()].sort((a, b) => a[0] - b[0]);
+}
+
+/** Candles of base in quote from stored buckets, regrouped to `interval`. Inverting swaps high and low; base-unit volume for a token1 base is token0 volume times the bucket's close. */
+export function candlesFromBuckets(buckets: readonly Bucket[], interval: number, baseIsToken0: boolean): ChartCandle[] {
+  const candles: ChartCandle[] = [];
+  for (const [minute, o0, h0, l0, c0, v0] of buckets) {
+    const [o, h, l, c] = baseIsToken0 ? [o0, h0, l0, c0] : [1 / o0, 1 / l0, 1 / h0, 1 / c0];
+    const volume = baseIsToken0 ? v0 : v0 * c0;
+    const time = Math.floor(minute / interval) * interval;
+    const last = candles[candles.length - 1];
+    if (last && last.time === time) { last.high = Math.max(last.high, h); last.low = Math.min(last.low, l); last.close = c; last.volume += volume; }
+    else { const open = last ? last.close : o; candles.push({ time, open, high: Math.max(h, open), low: Math.min(l, open), close: c, volume }); }
+  }
+  return candles;
+}
+
+async function readStoredChart(input: { endpoints: readonly string[]; pool: ChartPool; base: ChartToken; quote: ChartToken; store: ChartStore; fetchImpl: typeof fetch }): Promise<PairChart> {
+  const { pool, base, quote, store, fetchImpl } = input;
+  const baseIsToken0 = base.address === pool.token0;
+  const [dec0, dec1] = baseIsToken0 ? [base.decimals, quote.decimals] : [quote.decimals, base.decimals];
+  const key = chartKey(pool);
+  let record: ChartRecord | null = null;
+  try { record = parseChartRecord(await store.get(key)); } catch { /* an unreadable store is an empty one */ }
+  const window = await readAgreedLogs({ endpoints: input.endpoints, address: pool.address, topic: V3_SWAP_TOPIC, withFromTime: true, ...(record ? { fromBlockMin: record.head + 1, skipFromTimeAtMin: true } : {}), fetchImpl });
+  const advanced = !record || window.head > record.head;
+  const head = advanced ? window.head : record!.head, headTime = advanced ? window.headTime : record!.headTime;
+  let buckets = record?.buckets ?? [];
+  let gaps = record?.gaps ?? [];
+  let newTrades = 0;
+  if (advanced) {
+    // Dating: from the stored head when the new blocks follow it directly, otherwise from the window's own first block.
+    const contiguous = !!record && window.fromBlock === record.head + 1;
+    const anchorBlock = contiguous ? record!.head : window.fromBlock;
+    const anchorTime = contiguous ? record!.headTime : (window.fromTime ?? window.headTime);
+    if (record && !contiguous) gaps = [...gaps, [Math.floor(record.headTime / 60) * 60, Math.floor(anchorTime / 60) * 60]];
+    const span = window.head - anchorBlock;
+    const timeOf = (block: number) => span > 0 ? anchorTime + ((block - anchorBlock) * (window.headTime - anchorTime)) / span : window.headTime;
+    const trades = window.logs.map(log => poolTradeFromLog(log, dec0, dec1, timeOf(Number(BigInt(log.blockNumber))))).filter((t): t is PoolTrade => t !== null);
+    buckets = mergeTrades(buckets, trades);
+    newTrades = trades.length;
+  }
+  const cutoff = Math.floor((headTime - CHART_RETENTION_SECONDS) / 60) * 60;
+  buckets = buckets.filter(b => b[0] >= cutoff);
+  gaps = gaps.filter(g => g[1] >= cutoff);
+  let stored = false;
+  try { await store.set(key, JSON.stringify({ v: 1, head, headTime, writtenAt: Date.now(), buckets, gaps } satisfies ChartRecord)); stored = true; } catch { /* the store is a convenience */ }
+  const fromTime = buckets.length ? buckets[0][0] : headTime;
+  const storedSpan = headTime - fromTime;
+  const slot0 = await agreedCall(window.endpoints, pool.address, POOL.encodeFunctionData("slot0"), window.head, fetchImpl);
+  if (!isWord(slot0)) throw new Error("V01_PRICE_RPC_FAILED");
+  const lastPrice = humanPrice(wordAt(slot0, 0), baseIsToken0, dec0, dec1);
+  // The oracle is asked only when the stored history is short; with 24 h or more stored it is skipped entirely.
+  const lookback = storedSpan >= 86_400 ? 0 : await oracleLookback(window.endpoints, pool.address, window.head, storedSpan, fetchImpl);
+  if (lookback > storedSpan) {
+    const oracle = await readOracleCandles(window.endpoints, pool.address, window.head, window.headTime, lookback, baseIsToken0, dec0, dec1, fetchImpl);
+    return { pool, ...oracle, lastPrice, trades: 0, source: "oracle", gaps: gaps.length, stored };
+  }
+  const intervalSeconds = chooseInterval(storedSpan);
+  return { pool, candles: candlesFromBuckets(buckets, intervalSeconds, baseIsToken0), intervalSeconds, fromTime, toTime: headTime, lastPrice, trades: newTrades, source: "trades", gaps: gaps.length, stored };
+}
+
 /** The longest look-back (seconds) the pool's observe() answers, when it beats a log window of `logSeconds`; 0 when trades should be used. Both hosts must agree on every answer. */
 async function oracleLookback(endpoints: readonly string[], pool: string, head: number, logSeconds: number, fetchImpl: typeof fetch): Promise<number> {
   if (logSeconds >= CHART_MIN_TRADE_WINDOW) return 0;
@@ -187,7 +320,7 @@ export function chooseInterval(seconds: number): number {
 }
 
 /** Candles of the price of `base` in units of `quote` (human units, decimals applied), volume in base units. */
-export async function readPairChart(input: { endpoints: readonly string[]; pool: ChartPool; base: ChartToken; quote: ChartToken; fetchImpl?: typeof fetch }): Promise<PairChart> {
+export async function readPairChart(input: { endpoints: readonly string[]; pool: ChartPool; base: ChartToken; quote: ChartToken; store?: ChartStore; fetchImpl?: typeof fetch }): Promise<PairChart> {
   const fetchImpl = input.fetchImpl ?? fetch;
   const pool: ChartPool = { ...input.pool, address: normalize(input.pool.address), token0: normalize(input.pool.token0), token1: normalize(input.pool.token1) };
   const base: ChartToken = { address: normalize(input.base.address), decimals: input.base.decimals };
@@ -195,6 +328,7 @@ export async function readPairChart(input: { endpoints: readonly string[]; pool:
   for (const d of [base.decimals, quote.decimals]) if (!Number.isInteger(d) || d < 0 || d > 36) throw new Error("CHART_DECIMALS_INVALID");
   const tokens = [pool.token0, pool.token1];
   if (base.address === quote.address || !tokens.includes(base.address) || !tokens.includes(quote.address)) throw new Error("CHART_PAIR_INVALID");
+  if (input.store) return readStoredChart({ endpoints: input.endpoints, pool, base, quote, store: input.store, fetchImpl });
   const window = await readAgreedLogs({ endpoints: input.endpoints, address: pool.address, topic: V3_SWAP_TOPIC, withFromTime: true, fetchImpl });
   const fromTime = window.fromTime ?? window.headTime, toTime = window.headTime;
   const span = window.head - window.fromBlock;
@@ -212,7 +346,7 @@ export async function readPairChart(input: { endpoints: readonly string[]; pool:
   const lastPrice = humanPrice(wordAt(slot0, 0), baseIsToken0, dec0, dec1);
   if (lookback > toTime - fromTime) {
     const oracle = await readOracleCandles(window.endpoints, pool.address, window.head, window.headTime, lookback, baseIsToken0, dec0, dec1, fetchImpl);
-    return { pool, ...oracle, lastPrice, trades: 0, source: "oracle" };
+    return { pool, ...oracle, lastPrice, trades: 0, source: "oracle", gaps: 0, stored: false };
   }
-  return { pool, candles: toCandlesBy(trades, intervalSeconds, t => t.volume), intervalSeconds, fromTime, toTime, lastPrice, trades: trades.length, source: "trades" };
+  return { pool, candles: toCandlesBy(trades, intervalSeconds, t => t.volume), intervalSeconds, fromTime, toTime, lastPrice, trades: trades.length, source: "trades", gaps: 0, stored: false };
 }

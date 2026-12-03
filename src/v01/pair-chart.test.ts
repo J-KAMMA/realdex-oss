@@ -1,7 +1,7 @@
 // RealDEX pair chart tests (AGPL-3.0-only). Client-side only: never import from server code.
 import { describe, expect, it } from "vitest";
 import { Interface } from "ethers";
-import { V3_SWAP_TOPIC, chartEndpoints, chooseInterval, findChartPool, readPairChart, type ChartPool } from "./pair-chart";
+import { CHART_KEY_PREFIX, V3_SWAP_TOPIC, candlesFromBuckets, chartEndpoints, chooseInterval, findChartPool, mergeTrades, parseChartRecord, pruneChartStore, readPairChart, type ChartPool, type ChartStore } from "./pair-chart";
 import { CCTP_V2_CHAINS } from "./cctp-v2";
 import type { V3VenueSpec } from "./v3-route";
 
@@ -26,7 +26,7 @@ const swapLog = (s: Swap, pool: string) => ({
   topics: [V3_SWAP_TOPIC, "0x" + pad(USDC), "0x" + pad(USDC)], data: "0x" + int(s.amount0) + int(s.amount1) + pad(s.sqrt) + pad(1000n) + int(-5n), ...(s.removed ? { removed: true } : {}),
 });
 
-type Chain = { chainId?: number; head?: number; liquidity?: Record<string, bigint>; pools?: Record<string, string>; swaps?: Swap[]; slot0Sqrt?: bigint; blockTime?: number; startTime?: number; oracleMax?: number; ticks?: [number, number] };
+type Chain = { chainId?: number; head?: number; liquidity?: Record<string, bigint>; pools?: Record<string, string>; swaps?: Swap[]; slot0Sqrt?: bigint; blockTime?: number; startTime?: number; oracleMax?: number; ticks?: [number, number]; log?: { method: string; params: any[]; url: string }[] }; // eslint-disable-line @typescript-eslint/no-explicit-any
 const OBSERVE = new Interface(["function observe(uint32[] secondsAgos) view returns (int56[] tickCumulatives, uint160[] secondsPerLiquidityCumulativeX128)"]);
 function chain(c: Chain = {}): typeof fetch {
   const head = c.head ?? 0x2710, blockTime = c.blockTime ?? 12, start = c.startTime ?? 1_000_000;
@@ -34,6 +34,7 @@ function chain(c: Chain = {}): typeof fetch {
   const liquidity = c.liquidity ?? { [POOL_A500]: 5n, [POOL_A3000]: 900n, [POOL_B500]: 40n };
   return (async (_url: string, init: RequestInit) => {
     const { method, params } = JSON.parse(String(init.body));
+    c.log?.push({ method, params, url: _url });
     let result: unknown;
     if (method === "eth_chainId") result = "0x" + (c.chainId ?? 1).toString(16);
     else if (method === "eth_blockNumber") result = "0x" + head.toString(16);
@@ -230,6 +231,157 @@ describe("chartEndpoints", () => {
     expect(eth.every(u => u.startsWith("https://"))).toBe(true);
     expect(chartEndpoints(8453).some(u => eth.includes(u))).toBe(false);
     expect(chartEndpoints(999_999)).toEqual([]);
+  });
+});
+
+const memoryStore = (): ChartStore & { map: Map<string, string> } => {
+  const map = new Map<string, string>();
+  return { map, get: async k => map.get(k) ?? null, set: async (k, v) => { map.set(k, v); }, keys: async () => [...map.keys()], delete: async k => { map.delete(k); } };
+};
+const KEY = CHART_KEY_PREFIX + "1:" + POOL_A500;
+const one = (n: number) => 1_000_000n * BigInt(n); // n USDC of token0
+const ranges = (log: { method: string; params: any[] }[]) => log.filter(l => l.method === "eth_getLogs").map(l => [Number(BigInt(l.params[0].fromBlock)), Number(BigInt(l.params[0].toBlock))]); // eslint-disable-line @typescript-eslint/no-explicit-any
+
+describe("device history", () => {
+  it("fills the store on the first read", async () => {
+    const store = memoryStore();
+    const chart = await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ swaps: [{ block: 100, amount0: one(2000), amount1: -(10n ** 18n), sqrt: at2000 }, { block: 5000, amount0: one(1), amount1: -1n, sqrt: at2000 }] }) });
+    expect(chart.stored).toBe(true);
+    expect(chart.gaps).toBe(0);
+    const record = parseChartRecord(store.map.get(KEY) ?? null)!;
+    expect(record.head).toBe(9998);
+    expect(record.buckets).toHaveLength(2);
+    expect(record.buckets[0][5]).toBeCloseTo(2000, 9); // token0 volume
+    expect(chart.candles[0].close).toBeCloseTo(2000, 3);
+  });
+
+  it("fetches only the new blocks on the second read", async () => {
+    const store = memoryStore();
+    const swaps = [{ block: 100, amount0: one(1), amount1: -1n, sqrt: at2000 }];
+    await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ swaps }) });
+    const log: { method: string; params: any[]; url: string }[] = []; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const chart = await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ head: 0x2710 + 100, swaps: [...swaps, { block: 10_050, amount0: one(3), amount1: -1n, sqrt: sqrtX96(4e8) }], log }) });
+    expect(ranges(log)).toEqual([[9999, 10_098], [9999, 10_098]]); // both hosts, only the catch-up range
+    expect(log.length).toBe(7); // 2 blockNumber + 2 getLogs + head block + 2 slot0
+    expect(parseChartRecord(store.map.get(KEY) ?? null)!.head).toBe(10_098);
+    expect(chart.trades).toBe(1);
+    expect(chart.candles.at(-1)!.close).toBeCloseTo(2500, 3);
+    expect(chart.source).toBe("trades");
+  });
+
+  it("does not read logs when no block is new", async () => {
+    const store = memoryStore();
+    await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ swaps: [{ block: 100, amount0: one(1), amount1: -1n, sqrt: at2000 }] }) });
+    const log: { method: string; params: any[]; url: string }[] = []; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const again = await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ swaps: [{ block: 100, amount0: one(1), amount1: -1n, sqrt: at2000 }], log }) });
+    expect(ranges(log)).toEqual([]);
+    expect(again.stored).toBe(true);
+  });
+
+  it("keeps old buckets and counts a gap when the blocks in between could not be read", async () => {
+    const store = memoryStore();
+    await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ blockTime: 1, swaps: [{ block: 9000, amount0: one(1), amount1: -1n, sqrt: at2000 }] }) });
+    const chart = await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ blockTime: 1, head: 200_002, swaps: [{ block: 150_000, amount0: one(1), amount1: -1n, sqrt: at2000 }] }) });
+    expect(chart.gaps).toBe(1);
+    const record = parseChartRecord(store.map.get(KEY) ?? null)!;
+    expect(record.gaps).toHaveLength(1);
+    expect(record.gaps[0][0]).toBeLessThan(record.gaps[0][1]);
+    expect(record.buckets).toHaveLength(2); // the old bucket survived
+    // The gap persists across a later contiguous read.
+    expect((await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ blockTime: 1, head: 200_010 }) })).gaps).toBe(1);
+  });
+
+  it("merges into a boundary minute without counting a trade twice", async () => {
+    const store = memoryStore();
+    // Block 9997 is in the same minute as the stored head (9998) and as the new block 9999.
+    await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ swaps: [{ block: 9997, amount0: one(1), amount1: -1n, sqrt: sqrtX96(5e8) }] }) });
+    const swaps = [{ block: 9997, amount0: one(1), amount1: -1n, sqrt: sqrtX96(5e8) }, { block: 9999, amount0: one(1), amount1: -1n, sqrt: sqrtX96(4e8) }];
+    await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ head: 0x2710 + 16, swaps }) });
+    const buckets = parseChartRecord(store.map.get(KEY) ?? null)!.buckets;
+    expect(buckets).toHaveLength(1);
+    expect(buckets[0][5]).toBeCloseTo(2, 12); // 1 + 1, not 3
+    expect(buckets[0][1]).toBeCloseTo(5e8 * 1e-12, 18); // open from the first trade
+    expect(buckets[0][4]).toBeCloseTo(4e8 * 1e-12, 18); // close from the newest
+    await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ head: 0x2710 + 16, swaps }) });
+    expect(parseChartRecord(store.map.get(KEY) ?? null)!.buckets[0][5]).toBeCloseTo(2, 12);
+    expect(mergeTrades([[60, 1, 2, 1, 2, 1]], [{ time: 70, price: 3, volume0: 1 }])).toEqual([[60, 1, 3, 1, 3, 2]]);
+  });
+
+  it("inverts stored buckets for a token1 base", async () => {
+    // token1 per token0: open 2, high 3, low 1, close 2.5, token0 volume 10.
+    expect(candlesFromBuckets([[0, 2, 3, 1, 2.5, 10]], 60, true)).toEqual([{ time: 0, open: 2, high: 3, low: 1, close: 2.5, volume: 10 }]);
+    expect(candlesFromBuckets([[0, 2, 3, 1, 2.5, 10]], 60, false)).toEqual([{ time: 0, open: 0.5, high: 1, low: 1 / 3, close: 0.4, volume: 25 }]);
+    const store = memoryStore();
+    const fetchImpl = chain({ swaps: [{ block: 100, amount0: one(2000), amount1: -(10n ** 18n), sqrt: at2000 }] });
+    const eth = await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl });
+    const usd = await readPairChart({ endpoints: HOSTS, pool, base: usdc, quote: weth, store, fetchImpl });
+    expect(eth.candles[0].close).toBeCloseTo(2000, 3);
+    expect(usd.candles[0].close).toBeCloseTo(0.0005, 9);
+  });
+
+  it("keeps at most 7 days and drops older gaps with them", async () => {
+    const store = memoryStore();
+    const headTime = 1_000_000 + 9998; // blockTime 1
+    const old = 1_009_920 - 8 * 86_400;
+    store.map.set(KEY, JSON.stringify({ v: 1, head: 9990, headTime: headTime - 8, writtenAt: 1, buckets: [[old, 1, 1, 1, 1, 1], [1_009_980, 2, 2, 2, 2, 1]], gaps: [[old, old + 60], [1_009_000, 1_009_500]] }));
+    await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ blockTime: 1 }) });
+    const record = parseChartRecord(store.map.get(KEY) ?? null)!;
+    expect(record.buckets.map(b => b[0])).toEqual([1_009_980]);
+    expect(record.gaps).toEqual([[1_009_000, 1_009_500]]);
+  });
+
+  it("ignores a malformed or unknown-version record and overwrites it", async () => {
+    const good = JSON.stringify({ v: 1, head: 5, headTime: 10, writtenAt: 1, buckets: [], gaps: [] });
+    expect(parseChartRecord(good)).not.toBeNull();
+    for (const bad of ["not json", "null", "[]", JSON.stringify({ v: 2, head: 5, headTime: 10, writtenAt: 1, buckets: [], gaps: [] }), JSON.stringify({ v: 1, head: 5, headTime: 10, writtenAt: 1, buckets: [], gaps: [], extra: 1 }),
+      JSON.stringify({ v: 1, head: 5, headTime: 10, writtenAt: 1, buckets: [[61, 1, 1, 1, 1, 1]], gaps: [] }), JSON.stringify({ v: 1, head: 5, headTime: 10, writtenAt: 1, buckets: [[60, 1, 1, 1, 1, 1], [60, 1, 1, 1, 1, 1]], gaps: [] }),
+      JSON.stringify({ v: 1, head: 5, headTime: 10, writtenAt: 1, buckets: [[60, 1, 0.5, 1, 1, 1]], gaps: [] }), JSON.stringify({ v: 1, head: -1, headTime: 10, writtenAt: 1, buckets: [], gaps: [] })]) expect(parseChartRecord(bad)).toBeNull();
+    const store = memoryStore();
+    store.map.set(KEY, '{"v":2,"buckets":"x"}');
+    const chart = await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store, fetchImpl: chain({ swaps: [{ block: 100, amount0: one(1), amount1: -1n, sqrt: at2000 }] }) });
+    expect(chart.stored).toBe(true);
+    expect(chart.gaps).toBe(0);
+    expect(parseChartRecord(store.map.get(KEY) ?? null)!.buckets).toHaveLength(1);
+  });
+
+  it("chooses trades or the oracle from the stored span and skips observe at 24 hours", async () => {
+    const swaps = [{ block: 100, amount0: one(1), amount1: -1n, sqrt: at2000 }];
+    // 9900 s stored (under 6 h) with an oracle that reaches 24 h: the oracle line is shown, the store still updated.
+    const short = memoryStore();
+    const shortChart = await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store: short, fetchImpl: chain({ blockTime: 1, oracleMax: 86_400, swaps }) });
+    expect(shortChart.source).toBe("oracle");
+    expect(shortChart.stored).toBe(true);
+    expect(parseChartRecord(short.map.get(KEY) ?? null)!.buckets).toHaveLength(1);
+    // The same history with an oracle that does not reach back: trades.
+    expect((await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store: memoryStore(), fetchImpl: chain({ blockTime: 1, swaps }) })).source).toBe("trades");
+    // 6 h or more stored: trades without any observe call; 24 h or more: still none.
+    for (const blockTime of [3, 12]) {
+      const log: { method: string; params: any[]; url: string }[] = []; // eslint-disable-line @typescript-eslint/no-explicit-any
+      const chart = await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, store: memoryStore(), fetchImpl: chain({ blockTime, oracleMax: 86_400, swaps, log }) });
+      expect(chart.source).toBe("trades");
+      expect(log.some(l => l.method === "eth_call" && l.params[0].data.startsWith("0x883bdbfd"))).toBe(false);
+    }
+  });
+
+  it("prunes the least recently written records beyond the limit", async () => {
+    const store = memoryStore();
+    const put = (key: string, writtenAt: number) => store.map.set(key, JSON.stringify({ v: 1, head: 1, headTime: 1, writtenAt, buckets: [], gaps: [] }));
+    put(CHART_KEY_PREFIX + "1:a", 30); put(CHART_KEY_PREFIX + "1:b", 10); put(CHART_KEY_PREFIX + "1:c", 20); store.map.set("other:x", "keep"); store.map.set(CHART_KEY_PREFIX + "1:bad", "garbage");
+    expect(await pruneChartStore(store, 2)).toBe(2);
+    expect([...store.map.keys()].sort()).toEqual([CHART_KEY_PREFIX + "1:a", CHART_KEY_PREFIX + "1:c", "other:x"]);
+    expect(await pruneChartStore({ get: async () => null, set: async () => {} }, 0)).toBe(0); // no keys/delete: a no-op
+  });
+
+  it("terminates when the log window is shorter than a host's span", async () => {
+    // Host b serves at most 100 blocks per getLogs, host a far more: the window (3000 blocks) is smaller than a's span.
+    const inner = chain({ swaps: [{ block: 9990, amount0: one(1), amount1: -1n, sqrt: at2000 }] });
+    const limited: typeof fetch = (async (url: string, init: RequestInit) => {
+      const { method, params } = JSON.parse(String(init.body));
+      if (method === "eth_getLogs" && url.includes("b.example") && Number(BigInt(params[0].toBlock)) - Number(BigInt(params[0].fromBlock)) + 1 > 100) return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "ranges over 100 blocks are not supported" } }));
+      return inner(url, init);
+    }) as unknown as typeof fetch;
+    const chart = await readPairChart({ endpoints: HOSTS, pool, base: weth, quote: usdc, fetchImpl: limited });
+    expect(chart.trades).toBe(1);
   });
 });
 

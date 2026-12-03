@@ -192,8 +192,8 @@ async function getLogs(endpoint: string, address: string, topic: string, from: n
 }
 
 /** Largest block span this host accepts for eth_getLogs (public hosts differ: 200 to 10,000+). */
-async function probeSpan(endpoint: string, address: string, topic: string, head: number, fetchImpl: typeof fetch): Promise<number> {
-  for (const span of SPANS) {
+async function probeSpan(endpoint: string, address: string, topic: string, head: number, fetchImpl: typeof fetch, spans: readonly number[] = SPANS): Promise<number> {
+  for (const span of spans) {
     try { await getLogs(endpoint, address, topic, Math.max(0, head - span + 1), head, fetchImpl); return span; } catch { /* try a smaller span */ }
   }
   throw new Error("V01_PRICE_RPC_FAILED");
@@ -230,7 +230,7 @@ export function distinctEndpoints(values: readonly string[]): string[] {
 export type AgreedLogWindow = { endpoints: string[]; logs: RawLog[]; head: number; headTime: number; fromBlock: number; fromTime?: number };
 
 /** Reads one contract's events of one topic from 2-4 independent hosts; only identical results are accepted. */
-export async function readAgreedLogs(input: { endpoints: readonly string[]; address: string; topic: string; withFromTime?: boolean; fetchImpl?: typeof fetch }): Promise<AgreedLogWindow> {
+export async function readAgreedLogs(input: { endpoints: readonly string[]; address: string; topic: string; withFromTime?: boolean; /** Read from this block on (a catch-up read): the window never starts earlier, and a short range skips the span probe. */ fromBlockMin?: number; /** With fromBlockMin: do not read the first block's time when the window starts exactly there. */ skipFromTimeAtMin?: boolean; fetchImpl?: typeof fetch }): Promise<AgreedLogWindow> {
   const fetchImpl = input.fetchImpl ?? fetch;
   const listed = distinctEndpoints(input.endpoints);
   // Public hosts often refuse getLogs (archive limits, usage caps). Every listed host is probed, the
@@ -239,7 +239,16 @@ export async function readAgreedLogs(input: { endpoints: readonly string[]; addr
   const alive = listed.filter((_, i) => heads[i].status === "fulfilled");
   const head = Math.min(...heads.flatMap(h => (h.status === "fulfilled" ? [h.value] : []))) - CONFIRMATIONS;
   if (alive.length < 2 || !(head > 0)) throw new Error("V01_PRICE_RPC_FAILED");
-  const probes = await Promise.allSettled(alive.map(endpoint => probeSpan(endpoint, input.address, input.topic, head, fetchImpl)));
+  const need = input.fromBlockMin === undefined ? undefined : head - input.fromBlockMin + 1;
+  if (need !== undefined && need <= 0) {
+    // Nothing new since the caller's last block: only the head block's time is read.
+    const b = await rpc(alive[0], "eth_getBlockByNumber", [hex(head), false], fetchImpl) as { timestamp?: string } | null;
+    if (!b?.timestamp) throw new Error("V01_PRICE_RPC_FAILED");
+    return { endpoints: alive, logs: [], head, headTime: Number(BigInt(b.timestamp)), fromBlock: head + 1 };
+  }
+  // A short catch-up range is read as it is; a longer one is probed with spans no wider than the range.
+  const probeSpans = need === undefined || need >= SPANS[0] ? SPANS : [need, ...SPANS.filter(x => x < need)];
+  const probes = need !== undefined && need <= SPANS[SPANS.length - 1] ? alive.map(() => ({ status: "fulfilled" as const, value: need })) : await Promise.allSettled(alive.map(endpoint => probeSpan(endpoint, input.address, input.topic, head, fetchImpl, probeSpans)));
   const working = alive.map((endpoint, i) => ({ endpoint, span: probes[i].status === "fulfilled" ? (probes[i] as PromiseFulfilledResult<number>).value : 0 })).filter(w => w.span > 0).sort((a, b) => b.span - a.span);
   if (working.length < 2) throw new Error("V01_PRICE_RPC_FAILED");
   // The two hosts read the same window; the smaller of their spans sets its length. Other working hosts stay as spares.
@@ -251,13 +260,15 @@ export async function readAgreedLogs(input: { endpoints: readonly string[]; addr
   for (;;) {
     chosen = working.slice(0, 2);
     if (chosen.length < 2) throw new Error("V01_PRICE_RPC_FAILED");
-    const full = Math.min(MAX_WINDOW, Math.min(chosen[0].span, chosen[1].span) * MAX_REQUESTS_PER_HOST);
+    const full = Math.min(MAX_WINDOW, Math.min(chosen[0].span, chosen[1].span) * MAX_REQUESTS_PER_HOST, need ?? MAX_WINDOW);
     // Some hosts answer recent ranges only: shrink the window until both hosts serve its oldest chunk.
     let failed: typeof chosen = [];
     let found = false;
     for (const size of [full, Math.floor(full / 4), Math.floor(full / 16), Math.floor(full / 64)]) {
       if (size < 1) break;
       const from = Math.max(0, head - size + 1);
+      // A window that one request per host covers is read directly: a failing host is dropped by the read below.
+      if (size <= Math.min(chosen[0].span, chosen[1].span)) { fromBlock = from; found = true; failed = []; break; }
       const tests = await Promise.allSettled(chosen.map(c => getLogs(c.endpoint, input.address, input.topic, from, Math.min(head, from + c.span - 1), fetchImpl)));
       failed = chosen.filter((_, i) => tests[i].status === "rejected");
       if (!failed.length) { fromBlock = from; found = true; break; }
@@ -272,7 +283,7 @@ export async function readAgreedLogs(input: { endpoints: readonly string[]; addr
   const block = await rpc(endpoints[0], "eth_getBlockByNumber", [hex(head), false], fetchImpl) as { timestamp?: string } | null;
   if (!block?.timestamp) throw new Error("V01_PRICE_RPC_FAILED");
   let fromTime: number | undefined;
-  if (input.withFromTime) {
+  if (input.withFromTime && !(input.skipFromTimeAtMin && fromBlock === input.fromBlockMin)) {
     // The first block's time is read from two hosts that must agree, so chains with other block times date trades right.
     const [first] = await agreedAnswers(endpoints, async (endpoint, spareLeft) => {
       const b = await rpc(endpoint, "eth_getBlockByNumber", [hex(fromBlock), false], fetchImpl, spareLeft ? 0 : 2) as { timestamp?: string } | null;
