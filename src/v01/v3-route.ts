@@ -170,6 +170,8 @@ export type V3SplitRouteQuote = {
 const SPLIT_CHUNKS = 10n;
 const SPLIT_MAX_LEGS = 3;
 const SPLIT_MAX_QUOTES = 40;
+/** How many chunks ahead the split searches read for the leg that took the last one (reads only, never counted or used until asked). */
+export const QUOTE_AHEAD = 2n;
 /** A split is searched only when 10% of the trade gets a price better than the whole trade by more than this (basis points). */
 const SPLIT_TRIGGER_BPS = 5n;
 /** A split is offered only when it returns more than this many basis points over the best single path. */
@@ -204,11 +206,18 @@ async function searchSplit(v: V3VenueSpec, a: string, b: string, amountIn: bigin
 
   let calls = 0;
   const memo = new Map<string, Promise<Proven | null>>();
-  const q = (leg: Proven, amount: bigint) => {
+  const counted = new Set<string>();
+  // A quote asked ahead of need (see the loop) is read the same way and kept in memo; it counts against the budget only once the search itself asks for it.
+  const get = (leg: Proven, amount: bigint) => {
     const key = `${legKey(leg.tokens, leg.fees)}|${amount}`;
     let p = memo.get(key);
-    if (!p) { if (++calls > SPLIT_MAX_QUOTES) throw new Error("V3_SPLIT_BUDGET"); p = quoteAt(leg.tokens, leg.fees, amount); memo.set(key, p); }
+    if (!p) { p = quoteAt(leg.tokens, leg.fees, amount); p.catch(() => undefined); memo.set(key, p); }
     return p;
+  };
+  const q = (leg: Proven, amount: bigint) => {
+    const key = `${legKey(leg.tokens, leg.fees)}|${amount}`;
+    if (!counted.has(key)) { if (++calls > SPLIT_MAX_QUOTES) throw new Error("V3_SPLIT_BUDGET"); counted.add(key); }
+    return get(leg, amount);
   };
   try {
     const head = await q(best, chunk);
@@ -216,8 +225,13 @@ async function searchSplit(v: V3VenueSpec, a: string, b: string, amountIn: bigin
     if (!head || best.amountOut * chunk * 10_000n >= head.amountOut * amountIn * (10_000n - SPLIT_TRIGGER_BPS)) return null;
 
     const alloc = legs.map(() => 0n), outs = legs.map(() => 0n), gas = legs.map(() => 0n), pools = legs.map(l => l.pools);
+    const sizeAt = (k: bigint) => (k === SPLIT_CHUNKS - 1n ? amountIn - chunk * (SPLIT_CHUNKS - 1n) : chunk);
+    let lead = 0;
     for (let k = 0n; k < SPLIT_CHUNKS; k++) {
-      const size = k === SPLIT_CHUNKS - 1n ? amountIn - chunk * (SPLIT_CHUNKS - 1n) : chunk;
+      const size = sizeAt(k);
+      // The leg that took the last chunk usually takes the next ones, and what it will be asked then does not depend on any answer
+      // still to come: ask the next few amounts now (the same reads, only earlier). The greedy choice below is unchanged.
+      for (let j = 1n, ahead = alloc[lead] + size; j <= QUOTE_AHEAD && k + j < SPLIT_CHUNKS; j++) { ahead += sizeAt(k + j); void get(legs[lead], ahead); }
       const tries = await Promise.all(legs.map(async (leg, i) => { const r = await q(leg, alloc[i] + size); return r ? { i, r } : null; }));
       let pick: { i: number; r: Proven } | null = null, pickGain = 0n;
       for (const t of tries) {
@@ -226,7 +240,7 @@ async function searchSplit(v: V3VenueSpec, a: string, b: string, amountIn: bigin
         if (gain > 0n && (pick === null || gain > pickGain)) { pick = t; pickGain = gain; }
       }
       if (!pick) return null;
-      alloc[pick.i] += size; outs[pick.i] = pick.r.amountOut; gas[pick.i] = pick.r.gasEstimate; pools[pick.i] = pick.r.pools;
+      alloc[pick.i] += size; outs[pick.i] = pick.r.amountOut; gas[pick.i] = pick.r.gasEstimate; pools[pick.i] = pick.r.pools; lead = pick.i;
     }
     const total = outs.reduce((s, x) => s + x, 0n);
     if ((total - best.amountOut) * 10_000n <= best.amountOut * SPLIT_MIN_GAIN_BPS) return null;

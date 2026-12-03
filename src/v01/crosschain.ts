@@ -322,11 +322,20 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
     if (!quote) { quote = bestRoute(v2Markets, v3Venues, a, b, amount, readers, chainId, [], solidlyVenues, false, woofiVenues, undefined, psmVenues).catch(() => [] as UnifiedRoute[]); plainQuotes.set(key, quote); }
     return quote;
   };
-  const gasWeiOf = async (chainId: number, rpcs: readonly string[]): Promise<bigint | null> => {
+  // A chain's gas price is read once per plan; a read that failed is forgotten, so a later ask reads it again.
+  const gasReads = new Map<number, Promise<bigint | null>>();
+  const gasWeiOf = (chainId: number, rpcs: readonly string[]): Promise<bigint | null> => {
     const known = input.gasPrices?.[chainId];
-    if (known !== undefined) return known > 0n ? known : null;
-    if (!input.readGasPrice) return null;
-    try { const p = await input.readGasPrice(rpcs); return p > 0n ? p : null; } catch { return null; }
+    if (known !== undefined) return Promise.resolve(known > 0n ? known : null);
+    if (!input.readGasPrice) return Promise.resolve(null);
+    let read = gasReads.get(chainId);
+    if (!read) {
+      const readGasPrice = input.readGasPrice;
+      read = (async () => { try { const p = await readGasPrice(rpcs); return p > 0n ? p : null; } catch { return null; } })();
+      gasReads.set(chainId, read);
+      void read.then(p => { if (p === null && gasReads.get(chainId) === read) gasReads.delete(chainId); });
+    }
+    return read;
   };
   const rpcsFor = (chainId: number): readonly string[] => CCTP_V2_CHAINS[chainId]?.rpcs ?? v2Markets.find(m => m.chainId === chainId)?.rpcs ?? v3Venues.find(v => v.chainId === chainId)?.rpcs ?? solidlyVenues.find(v => v.chainId === chainId)?.rpcs ?? woofiVenues.find(v => v.chainId === chainId)?.rpcs ?? dodoVenues.find(v => v.chainId === chainId)?.rpcs ?? psmVenues.find(v => v.chainId === chainId)?.rpcs ?? v4Venues.find(v => v.chainId === chainId)?.rpcs ?? [];
   /** native gas (wei) -> `token` base units on `chainId`, through the wrapped native token's best on-list route; null if there is none. */
@@ -362,6 +371,8 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
       found.sort((x, y) => (x.second.amountOut === y.second.amountOut ? 0 : x.second.amountOut > y.second.amountOut ? -1 : 1));
       return found.slice(0, 2);
     };
+    // The gas price does not depend on the route: read it beside the search, not after it.
+    if (input.readGasPrice && !input.gasPrices) void gasWeiOf(from.chainId, rpcsFor(from.chainId));
     const [direct, composites] = await Promise.all([routesOn(from.chainId, tokenIn, tokenOut, from.amount, outputToAccount, true), psmHere.length && input.psmTwoHop === true ? viaPsm().catch(() => []) : Promise.resolve([])]);
     const routes = direct.slice(0, MAX_SAME_CHAIN_CANDIDATES);
     if (!routes.length && !composites.length) return reject("CROSSCHAIN_NO_ROUTE");

@@ -19,6 +19,8 @@ export const XSPLIT_MAX_LEGS = 4;
 export const XSPLIT_MAX_CANDIDATES = 6;
 /** Most distinct (route, amount) quotes one search may ask for; one more aborts the search and leaves the single routes as they were. */
 export const XSPLIT_MAX_QUOTES = 160;
+/** How many chunks ahead the greedy loop reads for the route that took the last one (reads only; counted against the budget only when asked). */
+export const XSPLIT_QUOTE_AHEAD = 2n;
 /**
  * A split is searched only when the whole trade's rate is worse than a small part of it (a tenth on V3, which the venue search reads anyway;
  * a hundredth otherwise, one extra quote) by more than this many basis points. Below it the search costs thousands of reads for a gain the gas eats.
@@ -187,15 +189,27 @@ export async function searchCrossVenueSplit(input: XSplitSearch): Promise<Unifie
     const quoters = cands.map(r => legQuoter(r, input.env, pinned));
     let calls = 0;
     const memo = new Map<string, Promise<bigint | null>>();
-    const q = (i: number, amount: bigint) => {
+    const counted = new Set<string>();
+    // A quote asked ahead of need is read the same way and kept in memo; it counts against the budget only once the search asks for it.
+    const get = (i: number, amount: bigint) => {
       const key = `${i}|${amount}`;
       let p = memo.get(key);
-      if (!p) { if (++calls > XSPLIT_MAX_QUOTES) throw new Error("XSPLIT_BUDGET"); p = quoters[i](amount); memo.set(key, p); }
+      if (!p) { p = quoters[i](amount); p.catch(() => undefined); memo.set(key, p); }
       return p;
     };
+    const q = (i: number, amount: bigint) => {
+      const key = `${i}|${amount}`;
+      if (!counted.has(key)) { if (++calls > XSPLIT_MAX_QUOTES) throw new Error("XSPLIT_BUDGET"); counted.add(key); }
+      return get(i, amount);
+    };
     const alloc = cands.map(() => 0n), outs = cands.map(() => 0n), dead = cands.map(() => false);
+    const sizeAt = (k: bigint) => (k === XSPLIT_CHUNKS - 1n ? amountIn - chunk * (XSPLIT_CHUNKS - 1n) : chunk);
+    let lead = 0;
     for (let k = 0n; k < XSPLIT_CHUNKS; k++) {
-      const size = k === XSPLIT_CHUNKS - 1n ? amountIn - chunk * (XSPLIT_CHUNKS - 1n) : chunk;
+      const size = sizeAt(k);
+      // The route that took the last chunk usually takes the next ones, and what it will be asked then does not depend on any answer
+      // still to come: ask the next few amounts now (the same reads, only earlier). The greedy choice below is unchanged.
+      if (!dead[lead]) for (let j = 1n, ahead = alloc[lead] + size; j <= XSPLIT_QUOTE_AHEAD && k + j < XSPLIT_CHUNKS; j++) { ahead += sizeAt(k + j); void get(lead, ahead); }
       const legsUsed = alloc.filter(a => a > 0n).length;
       const tries = await Promise.all(cands.map(async (_, i) => {
         if (dead[i] || (alloc[i] === 0n && legsUsed >= XSPLIT_MAX_LEGS)) return null;
@@ -210,7 +224,7 @@ export async function searchCrossVenueSplit(input: XSplitSearch): Promise<Unifie
         if (gain > 0n && (pick === null || gain > pickGain)) { pick = t; pickGain = gain; }
       }
       if (!pick) return null;
-      alloc[pick.i] += size; outs[pick.i] = pick.out;
+      alloc[pick.i] += size; outs[pick.i] = pick.out; lead = pick.i;
     }
     const chosen = cands.map((route, i) => ({ route, i })).filter(({ i }) => alloc[i] > 0n);
     if (chosen.length < 2) return null;
