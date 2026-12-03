@@ -19,8 +19,13 @@ export const XSPLIT_MAX_LEGS = 4;
 export const XSPLIT_MAX_CANDIDATES = 6;
 /** Most distinct (route, amount) quotes one search may ask for; one more aborts the search and leaves the single routes as they were. */
 export const XSPLIT_MAX_QUOTES = 160;
-/** A split is searched only when a twentieth of the trade gets a price better than the whole trade by more than this (basis points). */
-export const XSPLIT_TRIGGER_BPS = 1n;
+/**
+ * A split is searched only when the whole trade's rate is worse than a small part of it (a tenth on V3, which the venue search reads anyway;
+ * a hundredth otherwise, one extra quote) by more than this many basis points. Below it the search costs thousands of reads for a gain the gas eats.
+ */
+export const XSPLIT_MIN_IMPACT_BPS = 10n;
+/** The small part the gate quotes when no price impact was learned for free: 1 / XSPLIT_PROBE_DIVISOR of the trade. */
+export const XSPLIT_PROBE_DIVISOR = 100n;
 
 export type XSplitEnv = {
   v2Markets: readonly V2MarketSpec[]; v3Venues: readonly V3VenueSpec[]; solidlyVenues: readonly SolidlyVenueSpec[]; woofiVenues: readonly WoofiVenueSpec[]; dodoVenues: readonly DodoVenueSpec[]; v4Venues: readonly V4VenueSpec[];
@@ -146,13 +151,24 @@ export async function searchCrossVenueSplit(input: XSplitSearch): Promise<Unifie
   const chunk = amountIn / XSPLIT_CHUNKS;
   if (chunk <= 0n || input.routes.length === 0) return null;
   const pinned = pinnedReaders(input.readers);
-  // Probe first: one quote of the best leg at one chunk. A trade that barely moves the price of its best route reads nothing more.
   const probeRoute = input.routes.find(isXSplitLeg);
   if (!probeRoute) return null;
   try {
-    const head = await legQuoter(probeRoute, input.env, pinned)(chunk);
-    // The chunk's price must beat the whole trade's price on the same route by more than the trigger.
-    if (head === null || (head * amountIn - probeRoute.amountOut * chunk) * 10_000n <= probeRoute.amountOut * chunk * XSPLIT_TRIGGER_BPS) return null;
+    // Gate: a trade that barely moves the price of its best route reads nothing more. The leader's impact is known for free when it is a V3 route
+    // (the venue search read a tenth of the trade); otherwise one quote of the best leg at a hundredth of the trade tells.
+    // The impact of the leader when known; else the smallest impact any listed V2 or V3 route reported (the depth of the deepest market for this pair at this size).
+    const impactOf = (r: UnifiedRoute): number | null => r.priceImpactBps ?? (r.kind === "v3" || r.kind === "v3split" ? r.quote.impactBps ?? null : null);
+    const impacts = input.routes.map(impactOf).filter((x): x is number => typeof x === "number" && Number.isFinite(x));
+    const known = impactOf(input.routes[0]) ?? (impacts.length ? Math.min(...impacts) : null);
+    if (known !== null && known !== undefined) {
+      if (BigInt(Math.floor(known)) <= XSPLIT_MIN_IMPACT_BPS) return null;
+    } else {
+      const small = amountIn / XSPLIT_PROBE_DIVISOR;
+      if (small <= 0n) return null;
+      const head = await legQuoter(probeRoute, input.env, pinned)(small);
+      // rate(small) vs rate(full) on the same route: head / small against probeRoute.amountOut / amountIn.
+      if (head === null || (head * amountIn - probeRoute.amountOut * small) * 10_000n <= head * amountIn * XSPLIT_MIN_IMPACT_BPS) return null;
+    }
     const found = new Map<string, XSplitLegRoute>();
     const consider = (list: readonly UnifiedRoute[]) => { for (const r of list) if (isXSplitLeg(r) && !found.has(r.id)) found.set(r.id, r); };
     consider(input.routes);

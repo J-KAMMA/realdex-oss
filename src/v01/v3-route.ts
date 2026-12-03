@@ -155,6 +155,8 @@ export type V3RouteQuote = {
   /** Token addresses in swap order, length 2 (direct) or 3 (two-hop). */
   path: string[]; fees: number[]; pools: string[];
   tokenIn: string; tokenOut: string; amountIn: bigint; amountOut: bigint; gasEstimate: bigint; hops: 1 | 2; best: boolean;
+  /** How much worse the whole trade's rate is than a tenth of it on this venue's best path, in basis points. Set only when the split search read that tenth anyway: no read is made to learn it. */
+  impactBps?: number;
 };
 
 /** Split routing inside one venue (see searchSplit): the pools of different legs never overlap. */
@@ -162,6 +164,7 @@ export type V3SplitLeg = { id: string; path: string[]; fees: number[]; pools: st
 export type V3SplitRouteQuote = {
   id: string; venueId: string; label: string; chainId: number;
   legs: V3SplitLeg[]; tokenIn: string; tokenOut: string; amountIn: bigint; amountOut: bigint; gasEstimate: bigint; hops: 1 | 2; best: boolean;
+  impactBps?: number;
 };
 
 const SPLIT_CHUNKS = 10n;
@@ -184,7 +187,7 @@ type ProvenQuoter = (tokens: string[], fees: number[], amount: bigint) => Promis
  * uses at most SPLIT_MAX_QUOTES quoter calls, and returns a split only if it beats the best single
  * path by more than SPLIT_MIN_GAIN_BPS. Any failure leaves the single paths as they were.
  */
-async function searchSplit(v: V3VenueSpec, a: string, b: string, amountIn: bigint, singles: readonly Proven[], quoteAt: ProvenQuoter): Promise<V3SplitRouteQuote | null> {
+async function searchSplit(v: V3VenueSpec, a: string, b: string, amountIn: bigint, singles: readonly Proven[], quoteAt: ProvenQuoter, seen?: { impactBps?: number }): Promise<V3SplitRouteQuote | null> {
   if (singles.length < 2) return null;
   const chunk = amountIn / SPLIT_CHUNKS;
   if (chunk <= 0n) return null;
@@ -209,6 +212,7 @@ async function searchSplit(v: V3VenueSpec, a: string, b: string, amountIn: bigin
   };
   try {
     const head = await q(best, chunk);
+    if (head && seen && head.amountOut > 0n) { const gap = head.amountOut * amountIn - best.amountOut * chunk; seen.impactBps = gap <= 0n ? 0 : Number((gap * 10_000n) / (head.amountOut * amountIn)); }
     if (!head || best.amountOut * chunk * 10_000n >= head.amountOut * amountIn * (10_000n - SPLIT_TRIGGER_BPS)) return null;
 
     const alloc = legs.map(() => 0n), outs = legs.map(() => 0n), gas = legs.map(() => 0n), pools = legs.map(l => l.pools);
@@ -272,7 +276,12 @@ async function quoteVenue(v: V3VenueSpec, a: string, b: string, amountIn: bigint
   ]);
   for (const q of direct) if (q) push(q);
   for (const q of hops) if (q) push(q);
-  return { routes: out, split: await searchSplit(v, a, b, amountIn, proven, quote) };
+  const seen: { impactBps?: number } = {};
+  const split = await searchSplit(v, a, b, amountIn, proven, quote, seen);
+  // Not enumerable: it travels with the quote for the split gate and never changes what a route serializes to.
+  const hide = (o: object, v: number) => Object.defineProperty(o, "impactBps", { value: v, enumerable: false, writable: true, configurable: true });
+  if (seen.impactBps !== undefined) { for (const r of out) hide(r, seen.impactBps); if (split) hide(split, seen.impactBps); }
+  return { routes: out, split };
 }
 
 // ---- Plans ----

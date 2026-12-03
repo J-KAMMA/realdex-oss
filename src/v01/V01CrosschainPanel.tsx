@@ -4,7 +4,8 @@ import { ACROSS_CHAINS } from "./across";
 import { CCTP_V2_CHAINS, readCctpFees } from "./cctp-v2";
 import { V2_EXECUTION_CHAIN_IDS, liveV2Readers } from "./v2-route";
 import { parseMarketList, type V2MarketSpec } from "./uniswap-v2-market";
-import { parseV3Venues } from "./v3-route";
+import { parseV3Venues, type UnifiedXSplitRoute } from "./v3-route";
+import { xsplitApprovalKeys, xsplitPermitCount } from "./xsplit";
 import { liveGasPriceReader, parseCrosschainState, planCrosschain, practicalCandidates, type CrosschainCandidate, type CrosschainPlan, type CrosschainState } from "./crosschain";
 import { liveReceiptReader, runCrosschain, type CrosschainWallet } from "./crosschain-runner";
 import marketListExample from "./market-list.example.json";
@@ -168,6 +169,7 @@ export function V01CrosschainPanel(props: { wallet?: Eip1193 }) {
       <dt>手順</dt><dd>{c.steps.map(s => `${NAMES[s.chainId] ?? s.chainId}で${STEP_NAMES[s.kind] ?? s.kind}`).join(" → ")}</dd>
       <dt>手数料</dt><dd>プール {[c.fees.sourcePoolFeeBps, c.fees.destinationPoolFeeBps].filter(v => v != null).map(v => `${(v as number) / 100}%`).join(" + ") || "なし"} · {bridgeFee(c)} · RealDEX の取り分はありません</dd>
     </dl>
+      {c.sourceRoute?.kind === "xsplit" && <p className="v01-lock" data-testid="xsplit-note">{xsplitNote(c.sourceRoute, c.partialFillPossible === true)}</p>}
       {c.kind === "across" && c.stages.across?.deliversNative && <p className="v01-lock">この経路では受取先に WETH ではなく ETH（ネイティブ）が届きます。数量は同じです。</p>}
       {c.kind === "across" && c.stages.across && <p className="v01-lock">期限: 中継者は約{minutes(Math.max(5, c.estimatedSeconds))}で届けます。{minutes(Math.max(0, c.stages.across.fillDeadline - c.stages.across.quoteTimestamp))}以内に届かなければ、Across の返金手順で送った元のチェーンに戻ります（再送はしません）。</p>}
       <p className="v01-lock">⚠ 本番チェーンの実際の資産です。未監査のソフトです。両方のチェーンのガス代が要ります。途中で閉じても、この画面から続きを再開できます。</p>
@@ -178,6 +180,12 @@ export function V01CrosschainPanel(props: { wallet?: Eip1193 }) {
     {(status || busy) && <p className="v01-state" aria-live="polite">{busy && !status ? "…" : status}</p>}
     {error && <p className="v01-warning" role="alert">{error}</p>}
   </section>;
+}
+
+/** One plain line before signing a cross-venue split: how many legs and transactions, that each leg has its own minimum, and whether it can stop half-way. */
+export function xsplitNote(route: UnifiedXSplitRoute, partialFillPossible: boolean): string {
+  const legs = route.planner.legs.length, txs = xsplitApprovalKeys(route).length + xsplitPermitCount(route) + legs;
+  return `${legs}本に分けて交換します（取引${txs}回・各本に最低受取があります）。${partialFillPossible ? "途中で止まると、一部だけ交換済みになります。" : "一括で実行され、一部だけ交換済みにはなりません。"}`;
 }
 
 function explain(reason: unknown): string {

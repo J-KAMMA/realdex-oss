@@ -19,6 +19,15 @@ describe("kyberRouteHints", () => {
     expect(seen[0]).toContain("includedSources=uniswapv3");
     expect(seen[0]).not.toMatch(/sender|recipient|origin|account/i);
   });
+  it("splits a composite id on / and keeps the parts it can build, so the hint is not dropped", async () => {
+    const q = query({ woofiVenues: [{ id: "base-woofi", chainId: 8453 }] as never });
+    const hint = await kyberRouteHints(answer([[{ exchange: "woofi-v3/uniswapv3", tokenIn: WETH, tokenOut: USDC }]]))(q);
+    expect(hint).toEqual({ v3VenueIds: ["base-univ3"], v2: false, solidlyVenueIds: [], intermediates: [], clNamed: false, clPools: [], woofiVenueIds: ["base-woofi"] });
+    // one part unknown: the known part still hints
+    expect((await kyberRouteHints(answer([[{ exchange: "kipseli-prop/uniswapv3", tokenIn: WETH, tokenOut: USDC }]]))(q))?.v3VenueIds).toEqual(["base-univ3"]);
+    // no part buildable: no hint, as for a single unknown id
+    expect(await kyberRouteHints(answer([[{ exchange: "kipseli-prop/other-dex", tokenIn: WETH, tokenOut: USDC }]]))(q)).toBeNull();
+  });
   it("gives no hint for a venue it cannot map, a refused reply, a damaged body or an unserved chain", async () => {
     expect(await kyberRouteHints(answer([[{ exchange: "kipseli-prop", tokenIn: WETH, tokenOut: USDC }]]))(query())).toBeNull();
     expect(await kyberRouteHints(answer([[{ exchange: "uniswapv3", tokenIn: WETH, tokenOut: USDC }]], 429))(query())).toBeNull();

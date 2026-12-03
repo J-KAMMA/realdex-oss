@@ -37,6 +37,9 @@ const PERMIT2 = new Interface(["function allowance(address,address,address) view
 const on = <T extends { chainId: number }>(xs: readonly T[]) => xs.filter(x => x.chainId === CHAIN_ID);
 const v2Markets = on(parseMarketList(marketExample)), v3Venues = on(parseV3Venues(venuesExample)), solidlyVenues = on(parseSolidlyVenues(solidlyExample));
 const woofiVenues = on(parseWoofiVenues(woofiExample)), dodoVenues = on(parseDodoVenues(dodoExample)), psmVenues = on(parsePsmVenues(psmExample)), v4Venues = on(parseV4Venues(v4Example));
+// XSPLIT_FORK_NO_PANCAKE=1 drops Pancake (its quoter stalls a cold fork), XSPLIT_FORK_DODO=1 adds the DODO pools: both only choose which listed venues the fork plans over.
+const planV3 = process.env.XSPLIT_FORK_NO_PANCAKE === "1" ? v3Venues.filter(v => !/pancake/.test(v.id)) : v3Venues;
+const planDodo = process.env.XSPLIT_FORK_DODO === "1" ? dodoVenues : [];
 
 const trace = (message: string) => { if (process.env.XSPLIT_TRACE) appendFileSync(process.env.XSPLIT_TRACE, `${new Date().toISOString()} ${message}\n`); };
 let nextId = 0;
@@ -104,7 +107,7 @@ describe("USDC -> WETH 100,000 on Base: the cross-venue split, planned and run o
     const plan = await planCrosschain({
       from: { chainId: CHAIN_ID, token: USDC, amount }, to: { chainId: CHAIN_ID, token: WETH }, recipient, account,
       // Uniswap V3 and Pancake V3 and WOOFi only: every other Base venue (Slipstream, DODO, V4) stalls anvil's forking backend on a cold fork and a full plan outlives a non-archive host's state window.
-      v2Markets: [], v3Venues, woofiVenues, readers, nowSeconds: await chainTime(),
+      v2Markets: [], v3Venues: planV3, woofiVenues, dodoVenues: planDodo, readers, nowSeconds: await chainTime(),
       gasPrices: { [CHAIN_ID]: 1_000_000n },
     });
     trace("planned");
@@ -127,7 +130,7 @@ describe("USDC -> WETH 100,000 on Base: the cross-venue split, planned and run o
     };
     const wallet: CrosschainWallet = { account: async () => account, chainId: async () => CHAIN_ID, switchChain: async () => {}, send: async (_chainId, c) => raw(c) };
     const final = await runCrosschain({
-      plan, candidate: chosen, wallet, readers: runnerReaders, v2Markets: [], v3Venues, woofiVenues,
+      plan, candidate: chosen, wallet, readers: runnerReaders, v2Markets: [], v3Venues: planV3, woofiVenues, dodoVenues: planDodo,
       nowSeconds: () => chainTime(), onState: () => {}, sleep: ms => new Promise(r => setTimeout(r, Math.min(ms, 200))), receiptPollMs: 200, receiptTimeoutMs: 600_000,
     });
     expect(final.steps.every(s => s.status === "confirmed")).toBe(true);
@@ -149,4 +152,5 @@ describe("USDC -> WETH 100,000 on Base: the cross-venue split, planned and run o
     }
     expect(await view(USDC, ERC20.encodeFunctionData("balanceOf", [account]))).toBe(0n);
   }, 1_800_000);
+
 });

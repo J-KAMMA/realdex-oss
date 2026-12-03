@@ -2,9 +2,10 @@ import { Interface, id } from "ethers";
 import { describe, expect, it } from "vitest";
 import { buildSwapStep, advanceCrosschainState, newCrosschainState, parseCrosschainState, planCrosschain, type CrosschainCandidate, type CrosschainPlan } from "./crosschain";
 import { runCrosschain, type RunnerReaders, type WalletCall } from "./crosschain-runner";
-import { NOW, RECIPIENT, USDC, WETH, lc, sim, v2market, venue, type SimPool } from "./v3-split-sim";
-import { searchCrossVenueSplit, xsplitApprovalKeys } from "./xsplit";
+import { NOW, RECIPIENT, USDC, WETH, deepBest, lc, sim, v2market, venue, type SimPool } from "./v3-split-sim";
+import { XSPLIT_MIN_IMPACT_BPS, searchCrossVenueSplit, xsplitApprovalKeys } from "./xsplit";
 import type { UnifiedXSplitRoute } from "./v3-route";
+import { xsplitNote } from "./V01CrosschainPanel";
 
 const E18 = 10n ** 18n, E6 = 10n ** 6n, TEN = 10n * E18;
 const ERC20 = new Interface(["function approve(address,uint256)", "function allowance(address,address) view returns (uint256)"]);
@@ -231,5 +232,48 @@ describe("cross-venue split: search guard", () => {
     const s = sim(shallowV3(), { v2: deepV2 });
     const found = await searchCrossVenueSplit({ routes: [], discover: async () => [], tokenIn: WETH, tokenOut: USDC, amountIn: TEN, chainId: venue.chainId, readers: s.readers, env: { v2Markets: [], v3Venues: [venue], solidlyVenues: [], woofiVenues: [], dodoVenues: [], v4Venues: [] } });
     expect(found).toBeNull();
+  });
+});
+
+describe("cross-venue split: the panel's line before signing", () => {
+  it("says how many legs and transactions, that each leg has its own minimum, and whether it can stop half-way", async () => {
+    const seq = (await planWith()).chosen, r = xsplitOf(seq);
+    const txs = xsplitApprovalKeys(r).length + r.planner.legs.length;
+    const line = xsplitNote(r, true);
+    expect(line).toContain(`${r.planner.legs.length}本に分けて`);
+    expect(line).toContain(`取引${txs}回`);
+    expect(line).toContain("各本に最低受取");
+    expect(line).toContain("一部だけ交換済みになります。");
+    expect(xsplitNote(r, false)).not.toContain("途中で止まると");
+  });
+});
+
+describe("cross-venue split: the cost gate", () => {
+  const countCalls = async (amount: bigint, pools: SimPool[], crossVenueSplit: boolean) => {
+    const s = sim(pools, { v2: deepV2 });
+    let calls = 0;
+    const readers = { ...s.readers, call: (...a: Parameters<typeof s.readers.call>) => { calls++; return s.readers.call(...a); } };
+    const plan = await planCrosschain({
+      from: { chainId: venue.chainId, token: WETH, amount }, to: { chainId: venue.chainId, token: USDC }, recipient: RECIPIENT, account: RECIPIENT,
+      v2Markets: [v2market], v3Venues: [venue], readers, nowSeconds: NOW, gasPrices: GAS, ...(crossVenueSplit ? {} : { crossVenueSplit: false }),
+    });
+    return { calls, kind: plan.candidates[0].sourceRoute?.kind };
+  };
+  it("makes exactly the calls of a plan without the split for a small trade that barely moves the price", async () => {
+    for (const amount of [E18 / 100n, E18 / 10n]) {
+      const on = await countCalls(amount, deepBest(), true), off = await countCalls(amount, deepBest(), false);
+      expect(on.calls).toBe(off.calls);
+      expect(on.kind).not.toBe("xsplit");
+    }
+  });
+  it("makes exactly the calls of a plan without the split when the V2 pair leads and its impact is small", async () => {
+    const on = await countCalls(E18 / 100n, shallowV3(), true), off = await countCalls(E18 / 100n, shallowV3(), false);
+    expect(on.calls).toBe(off.calls);
+  });
+  it("searches only when the whole trade's rate is worse than a small part of it by more than the threshold", async () => {
+    const big = await countCalls(TEN, shallowV3(), true), none = await countCalls(TEN, shallowV3(), false);
+    expect(big.kind).toBe("xsplit");
+    expect(big.calls).toBeGreaterThan(none.calls);
+    expect(XSPLIT_MIN_IMPACT_BPS).toBe(10n);
   });
 });

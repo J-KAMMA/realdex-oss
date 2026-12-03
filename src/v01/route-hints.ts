@@ -140,10 +140,13 @@ export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https:/
         const tIn = norm(s.tokenIn), tOut = norm(s.tokenOut);
         if (!ADDRESS.test(tIn) || !ADDRESS.test(tOut)) return null;
         for (const t of [tIn, tOut]) if (t !== a && t !== b && !hint.intermediates.includes(t)) hint.intermediates.push(t);
-        if (v3Of.has(s.exchange)) { for (const id of v3Of.get(s.exchange)!) if (!hint.v3VenueIds.includes(id)) hint.v3VenueIds.push(id); }
-        else if (solidlyOf.has(s.exchange)) { if (/-cl$|slipstream/.test(s.exchange)) { hint.clNamed = true; const pool = typeof s.pool === "string" ? norm(s.pool) : ""; if (ADDRESS.test(pool) && !hint.clPools!.includes(pool) && hint.clPools!.length < MAX_CL_POOLS) hint.clPools!.push(pool); } for (const id of solidlyOf.get(s.exchange)!) if (!hint.solidlyVenueIds.includes(id)) hint.solidlyVenueIds.push(id); }
-        else if (s.exchange === WOOFI_SOURCE && woofi.length) { hint.woofiVenueIds ??= []; for (const v of woofi) if (!hint.woofiVenueIds.includes(v.id)) hint.woofiVenueIds.push(v.id); }
-        else if (v4.length && V4_SOURCES.includes(s.exchange)) {
+        const parts = s.exchange.includes("/") ? s.exchange.split("/") : [s.exchange];
+        let unmapped = 0;
+        for (const ex of parts) {
+        if (v3Of.has(ex)) { for (const id of v3Of.get(ex)!) if (!hint.v3VenueIds.includes(id)) hint.v3VenueIds.push(id); }
+        else if (solidlyOf.has(ex)) { if (/-cl$|slipstream/.test(ex)) { hint.clNamed = true; const pool = typeof s.pool === "string" ? norm(s.pool) : ""; if (ADDRESS.test(pool) && !hint.clPools!.includes(pool) && hint.clPools!.length < MAX_CL_POOLS) hint.clPools!.push(pool); } for (const id of solidlyOf.get(ex)!) if (!hint.solidlyVenueIds.includes(id)) hint.solidlyVenueIds.push(id); }
+        else if (ex === WOOFI_SOURCE && woofi.length) { hint.woofiVenueIds ??= []; for (const v of woofi) if (!hint.woofiVenueIds.includes(v.id)) hint.woofiVenueIds.push(v.id); }
+        else if (v4.length && V4_SOURCES.includes(ex)) {
           const extra = (s.poolExtra ?? {}) as { manager?: unknown; router?: unknown; fee?: unknown; tickSpacing?: unknown; hookAddress?: unknown };
           const manager = typeof extra.manager === "string" ? norm(extra.manager) : "", router = typeof extra.router === "string" ? norm(extra.router) : "";
           const venue = v4.find(v => v.poolManager === manager && v.universalRouter === router);
@@ -156,16 +159,19 @@ export function kyberRouteHints(fetchImpl: typeof fetch = fetch, base = "https:/
             if (typeof s.pool === "string" && norm(s.pool) === v4PoolId(key) && hint.v4Keys.length < MAX_V4_KEYS && !hint.v4Keys.some(k => v4PoolId(k) === norm(s.pool as string))) hint.v4Keys.push(key);
           } catch { /* a key that cannot be rebuilt is not used */ }
         }
-        else if (psmIds.length && PSM_SOURCES.includes(s.exchange)) { hint.psmVenueIds = hint.psmVenueIds ?? []; for (const id of psmIds) if (!hint.psmVenueIds.includes(id)) hint.psmVenueIds.push(id); }
-        else if (v2Names.has(s.exchange)) hint.v2 = true;
-        else if (dodoIds.length && DODO_SOURCES.includes(s.exchange)) {
+        else if (psmIds.length && PSM_SOURCES.includes(ex)) { hint.psmVenueIds = hint.psmVenueIds ?? []; for (const id of psmIds) if (!hint.psmVenueIds.includes(id)) hint.psmVenueIds.push(id); }
+        else if (v2Names.has(ex)) hint.v2 = true;
+        else if (dodoIds.length && DODO_SOURCES.includes(ex)) {
           // Only the pool address is taken; it is checked against DODO's factory registry before it is used.
           const pool = typeof s.pool === "string" ? norm(s.pool) : "";
           if (!ADDRESS.test(pool)) return null;
           hint.dodoVenueIds = [...new Set([...(hint.dodoVenueIds ?? []), ...dodoIds])];
           if (!(hint.dodoPools ?? []).includes(pool)) hint.dodoPools = [...(hint.dodoPools ?? []), pool];
         }
-        else return null;
+        else if (parts.length === 1) return null;
+        else unmapped++; // a composite id ("woofi-v3/uniswapv3") keeps the parts we can build and drops the rest
+        }
+        if (parts.length > 1 && unmapped === parts.length) return null;
       }
     }
     return hint;
