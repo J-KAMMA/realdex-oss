@@ -1,5 +1,5 @@
 import { id } from "ethers";
-import { assertDistinctPublicRpcEndpoints } from "../release/evm-json-rpc-reader";
+import { normalizePublicRpcEndpoint } from "../release/evm-json-rpc-reader";
 
 // Read-only price history for the fixed v0.1 pool, built from the pool's own
 // Swap events. No operator, indexer or price API is involved: two independent
@@ -47,14 +47,20 @@ export function agreedLogs(sets: RawLog[][]): RawLog[] {
 
 /** Groups trades into fixed-width OHLC candles. */
 export function toCandles(trades: readonly V01Trade[], intervalSeconds: number): V01Candle[] {
+  return toCandlesBy(trades, intervalSeconds, trade => trade.volumeAmbr);
+}
+
+/** The same grouping for any trade shape; `volumeOf` says how much each trade adds to a candle. */
+export function toCandlesBy<T extends { time: number; price: number }>(trades: readonly T[], intervalSeconds: number, volumeOf: (trade: T) => number): V01Candle[] {
   const candles: V01Candle[] = [];
   for (const trade of trades) {
+    const volume = volumeOf(trade);
     const time = Math.floor(trade.time / intervalSeconds) * intervalSeconds;
     const last = candles[candles.length - 1];
     if (last && last.time === time) {
       last.high = Math.max(last.high, trade.price); last.low = Math.min(last.low, trade.price);
-      last.close = trade.price; last.volume += trade.volumeAmbr;
-    } else candles.push({ time, open: last ? last.close : trade.price, high: Math.max(trade.price, last?.close ?? trade.price), low: Math.min(trade.price, last?.close ?? trade.price), close: trade.price, volume: trade.volumeAmbr });
+      last.close = trade.price; last.volume += volume;
+    } else candles.push({ time, open: last ? last.close : trade.price, high: Math.max(trade.price, last?.close ?? trade.price), low: Math.min(trade.price, last?.close ?? trade.price), close: trade.price, volume });
   }
   return candles;
 }
@@ -212,22 +218,70 @@ async function withRetry<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
-export type AgreedLogWindow = { endpoints: string[]; logs: RawLog[]; head: number; headTime: number; fromBlock: number };
+/** 2-12 distinct public https hosts (the usual 2-4 limit is for a quorum; a log read may list spares). */
+export function distinctEndpoints(values: readonly string[]): string[] {
+  if (values.length < 2 || values.length > 12) throw new Error("DEPLOYMENT_RPC_QUORUM_INVALID");
+  const endpoints = values.map(normalizePublicRpcEndpoint);
+  const hosts = endpoints.map(e => new URL(e).hostname.toLowerCase());
+  if (new Set(endpoints).size !== endpoints.length || new Set(hosts).size !== hosts.length) throw new Error("DEPLOYMENT_RPC_ENDPOINTS_NOT_INDEPENDENT");
+  return endpoints;
+}
+
+export type AgreedLogWindow = { endpoints: string[]; logs: RawLog[]; head: number; headTime: number; fromBlock: number; fromTime?: number };
 
 /** Reads one contract's events of one topic from 2-4 independent hosts; only identical results are accepted. */
-export async function readAgreedLogs(input: { endpoints: readonly string[]; address: string; topic: string; fetchImpl?: typeof fetch }): Promise<AgreedLogWindow> {
+export async function readAgreedLogs(input: { endpoints: readonly string[]; address: string; topic: string; withFromTime?: boolean; fetchImpl?: typeof fetch }): Promise<AgreedLogWindow> {
   const fetchImpl = input.fetchImpl ?? fetch;
-  const endpoints = assertDistinctPublicRpcEndpoints(input.endpoints);
-  const heads = await Promise.all(endpoints.map(async endpoint => Number(BigInt(await rpc(endpoint, "eth_blockNumber", [], fetchImpl) as string))));
-  const head = Math.min(...heads) - CONFIRMATIONS;
-  if (!(head > 0)) throw new Error("V01_PRICE_RPC_FAILED");
-  const spans = await Promise.all(endpoints.map(endpoint => probeSpan(endpoint, input.address, input.topic, head, fetchImpl)));
-  // Every host reads the same window; the host with the smallest span sets its length.
-  const fromBlock = Math.max(0, head - Math.min(MAX_WINDOW, Math.min(...spans) * MAX_REQUESTS_PER_HOST) + 1);
+  const listed = distinctEndpoints(input.endpoints);
+  // Public hosts often refuse getLogs (archive limits, usage caps). Every listed host is probed, the
+  // ones that fail are dropped, and the two with the largest spans are read; agreement stays two-host.
+  const heads = await Promise.allSettled(listed.map(async endpoint => Number(BigInt(await rpc(endpoint, "eth_blockNumber", [], fetchImpl) as string))));
+  const alive = listed.filter((_, i) => heads[i].status === "fulfilled");
+  const head = Math.min(...heads.flatMap(h => (h.status === "fulfilled" ? [h.value] : []))) - CONFIRMATIONS;
+  if (alive.length < 2 || !(head > 0)) throw new Error("V01_PRICE_RPC_FAILED");
+  const probes = await Promise.allSettled(alive.map(endpoint => probeSpan(endpoint, input.address, input.topic, head, fetchImpl)));
+  const working = alive.map((endpoint, i) => ({ endpoint, span: probes[i].status === "fulfilled" ? (probes[i] as PromiseFulfilledResult<number>).value : 0 })).filter(w => w.span > 0).sort((a, b) => b.span - a.span);
+  if (working.length < 2) throw new Error("V01_PRICE_RPC_FAILED");
+  // The two hosts read the same window; the smaller of their spans sets its length. Other working hosts stay as spares.
+  // Hosts that refused getLogs stay listed after them: they may still answer eth_call when a chosen host cannot.
+  // A host can pass the probe at the head yet refuse older ranges (archive limits): it is dropped and the next one stands in.
+  let fromBlock = 0;
+  let sets: RawLog[][] = [];
+  let chosen: { endpoint: string; span: number }[] = [];
+  for (;;) {
+    chosen = working.slice(0, 2);
+    if (chosen.length < 2) throw new Error("V01_PRICE_RPC_FAILED");
+    const full = Math.min(MAX_WINDOW, Math.min(chosen[0].span, chosen[1].span) * MAX_REQUESTS_PER_HOST);
+    // Some hosts answer recent ranges only: shrink the window until both hosts serve its oldest chunk.
+    let failed: typeof chosen = [];
+    let found = false;
+    for (const size of [full, Math.floor(full / 4), Math.floor(full / 16), Math.floor(full / 64)]) {
+      if (size < 1) break;
+      const from = Math.max(0, head - size + 1);
+      const tests = await Promise.allSettled(chosen.map(c => getLogs(c.endpoint, input.address, input.topic, from, Math.min(head, from + c.span - 1), fetchImpl)));
+      failed = chosen.filter((_, i) => tests[i].status === "rejected");
+      if (!failed.length) { fromBlock = from; found = true; break; }
+    }
+    if (!found) { if (!failed.length) throw new Error("V01_PRICE_RPC_FAILED"); for (const f of failed) working.splice(working.indexOf(f), 1); continue; }
+    const reads = await Promise.allSettled(chosen.map(c => readLogs(c.endpoint, input.address, input.topic, fromBlock, head, c.span, fetchImpl)));
+    if (reads.every(r => r.status === "fulfilled")) { sets = reads.map(r => (r as PromiseFulfilledResult<RawLog[]>).value); break; }
+    for (const [i, r] of reads.entries()) if (r.status === "rejected") working.splice(working.indexOf(chosen[i]), 1);
+  }
+  // Hosts that did not read logs stay listed after the chosen two: they may still answer eth_call when a chosen host cannot.
+  const endpoints = [...chosen.map(c => c.endpoint), ...alive.filter(e => !chosen.some(c => c.endpoint === e))];
   const block = await rpc(endpoints[0], "eth_getBlockByNumber", [hex(head), false], fetchImpl) as { timestamp?: string } | null;
   if (!block?.timestamp) throw new Error("V01_PRICE_RPC_FAILED");
-  const sets = await Promise.all(endpoints.map((endpoint, i) => readLogs(endpoint, input.address, input.topic, fromBlock, head, spans[i], fetchImpl)));
-  return { endpoints, logs: agreedLogs(sets), head, headTime: Number(BigInt(block.timestamp)), fromBlock };
+  let fromTime: number | undefined;
+  if (input.withFromTime) {
+    // The first block's time is read from two hosts that must agree, so chains with other block times date trades right.
+    const [first] = await agreedAnswers(endpoints, async (endpoint, spareLeft) => {
+      const b = await rpc(endpoint, "eth_getBlockByNumber", [hex(fromBlock), false], fetchImpl, spareLeft ? 0 : 2) as { timestamp?: string } | null;
+      if (!b || typeof b.timestamp !== "string" || !/^0x[0-9a-f]+$/i.test(b.timestamp)) throw new Error("V01_PRICE_RPC_FAILED");
+      return b.timestamp.toLowerCase();
+    }, value => value);
+    fromTime = Number(BigInt(first));
+  }
+  return { endpoints, logs: agreedLogs(sets), head, headTime: Number(BigInt(block.timestamp)), fromBlock, ...(fromTime === undefined ? {} : { fromTime }) };
 }
 
 /**
