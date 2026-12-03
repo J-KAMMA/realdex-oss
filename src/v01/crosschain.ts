@@ -297,18 +297,21 @@ export async function planCrosschain(input: PlanCrosschainInput): Promise<Crossc
   const withSplit = async (chainId: number, a: string, b: string, amount: bigint, toAccount: boolean): Promise<UnifiedRoute[]> => {
     const routes = await routesOn(chainId, a, b, amount, toAccount, false);
     if (input.crossVenueSplit === false || routes.length === 0) return routes;
-    const found = await searchCrossVenueSplit({
-      routes, discover: smaller => routesOn(chainId, a, b, smaller, toAccount, false), tokenIn: a, tokenOut: b, amountIn: amount, chainId, readers,
-      env: { v2Markets, v3Venues, solidlyVenues, woofiVenues, dodoVenues, v4Venues, ...(toAccount ? { dodoTrader: account } : {}) },
-    }).catch(() => null);
-    if (!found) return routes;
-    const gasWei = await gasWeiOf(chainId, rpcsFor(chainId));
-    if (gasWei === null) return routes;
-    const baseUnits = CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(routes[0]), splitUnits = CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(found);
-    const extraWei = splitUnits > baseUnits ? (splitUnits - baseUnits) * gasWei : 0n;
-    const extra = extraWei === 0n ? 0n : await nativeToToken(chainId, b, extraWei);
-    if (extra === null || found.amountOut - extra <= routes[0].amountOut) return routes;
-    return [{ ...found, best: true }, ...routes.map(r => ({ ...r, best: false }))];
+    // The split is an extra: any failure in looking for it (a read, the gas price, a leg of unusual shape) leaves the single routes as they were.
+    try {
+      const found = await searchCrossVenueSplit({
+        routes, discover: smaller => routesOn(chainId, a, b, smaller, toAccount, false), tokenIn: a, tokenOut: b, amountIn: amount, chainId, readers,
+        env: { v2Markets, v3Venues, solidlyVenues, woofiVenues, dodoVenues, v4Venues, ...(toAccount ? { dodoTrader: account } : {}) },
+      }).catch(() => null);
+      if (!found) return routes;
+      const gasWei = await gasWeiOf(chainId, rpcsFor(chainId));
+      if (gasWei === null) return routes;
+      const baseUnits = CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(routes[0]), splitUnits = CROSSCHAIN_GAS_UNITS.approve + routeGasUnits(found);
+      const extraWei = splitUnits > baseUnits ? (splitUnits - baseUnits) * gasWei : 0n;
+      const extra = extraWei === 0n ? 0n : await nativeToToken(chainId, b, extraWei);
+      if (extra === null || found.amountOut - extra <= routes[0].amountOut) return routes;
+      return [{ ...found, best: true }, ...routes.map(r => ({ ...r, best: false }))];
+    } catch { return routes; }
   };
   const outputToAccount = recipient === account;
   // The second leg of a PSM two-hop is searched without the outside route hint: it adds one more outside request before the search starts, for a pair (DAI to the target) the finder is not asked about.

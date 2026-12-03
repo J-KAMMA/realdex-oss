@@ -456,3 +456,20 @@ describe("planCrosschain native coin in", () => {
     expect(plan.rejections.map(r => r.code)).toEqual(["CROSSCHAIN_SAME_TOKEN"]);
   });
 });
+
+describe("a failing split search", () => {
+  const big = () => base({ from: { chainId: 8453, token: WETH_BASE, amount: 400n * E18 }, to: { chainId: 8453, token: BASE.usdc }, gasPrices: { 8453: 1_000_000_000n } });
+  it("is found for a trade that moves both pools", async () => {
+    const plan = await planCrosschain(big());
+    expect(plan.candidates[0].sourceRoute!.kind).toBe("xsplit");
+  });
+  it("never discards the single routes: a throw while costing the split falls back to them", async () => {
+    let reads = 0;
+    // The first read of the gas price is the split costing; the table throws once there, then answers.
+    const gasPrices = new Proxy({} as Record<number, bigint>, { get: () => { if (reads++ === 0) throw new Error("gas table broke"); return 1_000_000_000n; } });
+    const plan = await planCrosschain({ ...big(), gasPrices });
+    expect(plan.rejections.map(r => r.code)).not.toContain("CROSSCHAIN_NO_ROUTE");
+    expect(plan.candidates.length).toBeGreaterThan(0);
+    expect(plan.candidates.every(c => c.sourceRoute!.kind !== "xsplit")).toBe(true);
+  });
+});
