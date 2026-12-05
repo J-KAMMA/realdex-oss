@@ -52,22 +52,31 @@ test('without a wallet the swap screen points to the wallet screen', async () =>
   assert.ok([...document.querySelectorAll('#view-wallet button')].some((b) => b.textContent === '新しく作る'));
 });
 
-test('a signing request shows the full Rust text and answers once, approve or cancel', async () => {
+test('a signing request is only previewed: the page has no approve button and cannot answer', async () => {
   const { document, calls, handlers } = await boot({ exists: true, locked: false, address: ADDRESS });
   const detail = '【未監査・本物の資産】RealDEX は未監査のプログラムです。\nネットワーク Avalanche C-Chain (chain ID 43114)\ncalldata 2 bytes:\n0x1234';
-  handlers['wallet-confirm-request']({ payload: { id: 'a', summary: '交換・ブリッジ：交換（Avalanche）', detail, expiresAt: Date.now() + 120000 } });
+  handlers['wallet-confirm-preview']({ payload: { summary: '交換', detail } });
   const dialog = document.querySelector('dialog.confirm');
   assert.ok(dialog.open || dialog.hasAttribute('open'));
   assert.equal(dialog.querySelector('.confirm-detail').textContent, detail);
-  dialog.querySelector('.confirm-approve').click(); await flush();
-  dialog.querySelector('.confirm-approve').click(); await flush();
-  assert.deepEqual(calls.filter(([n]) => n === 'wallet_confirm_respond'), [['wallet_confirm_respond', { id: 'a', approved: true }]]);
-  handlers['wallet-confirm-request']({ payload: { id: 'b', summary: 's', detail: 'd', expiresAt: Date.now() + 120000 } });
-  dialog.querySelector('.confirm-deny').click(); await flush();
-  assert.deepEqual(calls.filter(([n]) => n === 'wallet_confirm_respond').at(-1), ['wallet_confirm_respond', { id: 'b', approved: false }]);
-  handlers['wallet-confirm-request']({ payload: { id: 'c', summary: 's', detail: 'd', expiresAt: Date.now() - 1 } });
-  await flush();
-  assert.deepEqual(calls.filter(([n]) => n === 'wallet_confirm_respond').at(-1), ['wallet_confirm_respond', { id: 'c', approved: false }], 'an expired request is refused');
+  assert.equal(dialog.querySelectorAll('button').length, 0);
+  handlers['wallet-confirm-closed']({ payload: {} });
+  assert.ok(!dialog.open && !dialog.hasAttribute('open'));
+  assert.equal(dialog.querySelector('.confirm-detail').textContent, '');
+  assert.ok(!calls.some(([n]) => /confirm/.test(n)), 'no confirm command exists');
+  for (const file of ['app.mjs', 'confirm-dialog.mjs', 'main.mjs']) {
+    assert.doesNotMatch(readFileSync(new URL(`./${file}`, import.meta.url), 'utf8'), /wallet_confirm_respond/, file);
+  }
+});
+
+test('an idle lock from Rust repaints the wallet chip and screen', async () => {
+  const state = { exists: true, locked: false, address: ADDRESS };
+  const { document, handlers } = await boot(state);
+  assert.equal(document.getElementById('wallet-chip').textContent, '0x1111…1111');
+  state.locked = true;
+  await handlers['wallet-locked']({}); await flush(); await flush();
+  assert.equal(document.getElementById('wallet-chip').textContent, '🔒 0x1111…1111');
+  assert.match(document.getElementById('view-wallet').textContent, /ロック中/);
 });
 
 test('the wallet token list comes from the swap engine list for that chain', async () => {

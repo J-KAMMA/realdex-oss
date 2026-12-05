@@ -8,7 +8,7 @@
 //! `ui/realdex-hosts.json`. There is no server, no telemetry and no fee of any kind.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
@@ -93,7 +93,9 @@ impl Settings {
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 /// The decrypted key, only between unlock and lock (or exit).
 static UNLOCKED: Mutex<Option<SigningKey>> = Mutex::new(None);
-static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+/// When the unlocked key was last used. After IDLE_LOCK without use the key is dropped.
+static LAST_USE: Mutex<Option<Instant>> = Mutex::new(None);
+pub const IDLE_LOCK: Duration = Duration::from_secs(15 * 60);
 static CONFIRMED_OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -137,7 +139,24 @@ fn stored() -> Result<Option<keystore::Sealed>, String> {
 }
 
 fn unlocked_key() -> Option<SigningKey> {
+    expire_if_idle(Instant::now());
     UNLOCKED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn touch() {
+    *LAST_USE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+fn idle_expired(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= IDLE_LOCK)
+}
+
+/// Locks the device key after IDLE_LOCK without use. Returns true if it locked just now.
+pub fn expire_if_idle(now: Instant) -> bool {
+    let mut key = UNLOCKED.lock().unwrap_or_else(|e| e.into_inner());
+    if key.is_none() || !idle_expired(*LAST_USE.lock().unwrap_or_else(|e| e.into_inner()), now) { return false; }
+    *key = None;
+    true
 }
 
 /// The Trezor account in use, if the user chose one: its index and the address the device reported.
@@ -192,6 +211,7 @@ fn active_signer() -> Result<Signer, String> {
 }
 
 pub fn status() -> Result<Value, String> {
+    expire_if_idle(Instant::now());
     let sealed = stored()?;
     let selected = chain_info(current_chain()).unwrap_or(&CHAINS[0]);
     let key_locked = UNLOCKED.lock().unwrap_or_else(|e| e.into_inner()).is_none();
@@ -238,12 +258,25 @@ pub fn use_device_key() -> Result<Value, String> {
 }
 
 fn keep(key: SigningKey) {
+    touch();
     *UNLOCKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
 }
 
 /// New wallet from a fresh 12-word phrase. The phrase is returned once so the user can write it
 /// down; it is not stored anywhere (only the encrypted key is).
-pub fn create(password: &str) -> Result<Value, String> {
+/// What create returns: the address and, once, the phrase. The phrase is wiped when this is dropped.
+#[derive(serde::Serialize)]
+pub struct Created {
+    address: String,
+    #[serde(serialize_with = "serialize_secret")]
+    phrase: zeroize::Zeroizing<String>,
+}
+
+fn serialize_secret<S: serde::Serializer>(value: &zeroize::Zeroizing<String>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(value.as_str())
+}
+
+pub fn create(password: &str) -> Result<Created, String> {
     keystore::check_password(password)?;
     let path = wallet_path()?;
     if keystore::read_file(&path)?.is_some() { return Err("wallet_exists".into()); }
@@ -251,7 +284,7 @@ pub fn create(password: &str) -> Result<Value, String> {
     keystore::write_new_file(&path, &keystore::seal(&key, password, keystore::PBKDF2_ROUNDS)?)?;
     let address = address_of(&key);
     keep(key);
-    Ok(json!({ "address": address, "phrase": phrase.as_str() }))
+    Ok(Created { address, phrase })
 }
 
 pub fn import(secret: &str, password: &str) -> Result<Value, String> {
@@ -464,18 +497,31 @@ fn native_amount(wei: u128) -> String {
     format!("{}.{:018}", wei / 1_000_000_000_000_000_000, wei % 1_000_000_000_000_000_000)
 }
 
-/// What the confirmation screen shows. The trusted warning comes first; the swap screen's own
-/// description follows it and cannot push it down.
-fn prepared_detail(prepared: &PreparedTransaction, explanation: &str, on_trezor: bool) -> Result<String, String> {
+/// The page's own description, made inert: no control characters or line breaks, at most 200 characters.
+fn app_description(summary: &str) -> String {
+    summary.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect::<String>().trim().to_owned()
+}
+
+/// What the confirmation shows, built in Rust only. The unaudited warning comes first, then the
+/// facts read from the transaction itself (with any approval decoded here), and only at the end
+/// the page's description, marked as such. `full_calldata` is for the page's preview; the native
+/// dialog shows the size, selector and hash of the calldata instead of thousands of hex digits.
+fn confirm_text(prepared: &PreparedTransaction, approval: Option<&crate::approval::Approval>, summary: &str, on_trezor: bool, full_calldata: bool) -> Result<String, String> {
     let chain = chain_info(prepared.chain_id).ok_or("wallet_chain_unsupported")?;
     let fees = &prepared.fees;
-    let explanation = if explanation.is_empty() { String::new() } else { format!("交換画面の説明:\n{explanation}\n\n") };
     let device = if on_trezor { "このあと Trezor の画面に同じ宛先・数量が出ます。本体で確かめて承認してください。\n" } else { "" };
+    let approval = approval.map(crate::approval::describe).unwrap_or_default();
+    let calldata = if full_calldata {
+        format!("calldata {} bytes:\n{}", prepared.data.len(), prepared.data_hex)
+    } else {
+        let selector = prepared.data.get(..4).map(keystore::hex).unwrap_or_default();
+        format!("calldata {} bytes (先頭 0x{selector}, keccak256 0x{})", prepared.data.len(), keystore::hex(&keccak256(&prepared.data)))
+    };
     let detail = format!(
-        "【未監査・本物の資産】RealDEX は未監査のプログラムです。本物の資産が動きます。ネットワーク・宛先・数量を確かめてから承認してください。\n{device}{explanation}ネットワーク {} (chain ID {})\n送信元 {}\n宛先 {}\n数量 {} wei ({} {})\nnonce {}\nガス上限 {}\n優先手数料 {} wei/gas\n最大手数料 {} wei/gas\n実行ガス代の上限 {} wei ({} {})\n数量と実行ガス代の合計上限 {} wei ({} {})\nガス代はネットワークに払う分だけです。RealDEX は手数料を取りません。L1データ料は含みません。\ncalldata {} bytes:\n{}",
+        "【未監査・本物の資産】RealDEX は未監査のプログラムです。本物の資産が動きます。ネットワーク・宛先・数量を確かめてから承認してください。\n{device}\nネットワーク {} (chain ID {})\n送信元 {}\n宛先 {}\n数量 {} wei ({} {})\n{approval}nonce {}\nガス上限 {}\n優先手数料 {} wei/gas\n最大手数料 {} wei/gas\n実行ガス代の上限 {} wei ({} {})\n数量と実行ガス代の合計上限 {} wei ({} {})\nガス代はネットワークに払う分だけです。RealDEX は手数料を取りません。L1データ料は含みません。\n{calldata}\n\nアプリの説明（参考）: {}",
         chain.name, chain.id, prepared.from, prepared.to, prepared.value, native_amount(prepared.value), chain.symbol, prepared.nonce,
         fees.gas_limit, fees.priority, fees.max_fee, fees.execution_cap, native_amount(fees.execution_cap), chain.symbol,
-        fees.value_and_execution_cap, native_amount(fees.value_and_execution_cap), chain.symbol, prepared.data.len(), prepared.data_hex,
+        fees.value_and_execution_cap, native_amount(fees.value_and_execution_cap), chain.symbol, app_description(summary),
     );
     if detail.len() > MAX_CONFIRM_TEXT_BYTES { return Err("wallet_params_invalid".into()); }
     Ok(detail)
@@ -606,67 +652,42 @@ async fn send_prepared(prepared: &PreparedTransaction) -> Result<String, String>
 /// shows everything and signs after an explicit approval.
 pub async fn send_contract_confirmed(app: &AppHandle, chain_id: u64, to: &str, value_wei_hex: &str, data_hex: &str, summary: &str) -> Result<String, String> {
     ensure_selected(chain_id)?;
-    validate_transaction(chain_id, to, value_wei_hex, data_hex)?;
+    let (_, _, data) = validate_transaction(chain_id, to, value_wei_hex, data_hex)?;
+    let approval = crate::approval::check(to, &data)?;
     let _operation = CONFIRMED_OPERATION.try_lock().map_err(|_| "wallet_confirm_busy")?;
     let (from, on_trezor) = match active_signer()? { Signer::Trezor(account) => (account.address, true), Signer::Key(key) => (address_of(&key), false) };
     let endpoint = verified_endpoint(chain_id).await.map_err(|_| "wallet_fee_unavailable")?;
     let rpc_endpoint = endpoint.clone();
     let prepared = prepare_transaction_with(chain_id, to, value_wei_hex, data_hex, endpoint, from, |method, params| { let e = rpc_endpoint.clone(); async move { rpc_call_at(&e, method, params).await } }, Instant::now).await?;
-    let detail = prepared_detail(&prepared, summary, on_trezor)?;
-    if !request_confirmation(app, summary, &detail).await? {
-        return Err("wallet_user_rejected".into());
+    let preview = confirm_text(&prepared, approval.as_ref(), summary, on_trezor, true)?;
+    let text = confirm_text(&prepared, approval.as_ref(), summary, on_trezor, false)?;
+    // The page gets a read-only preview. It cannot answer: the decision is the native dialog's.
+    let _ = app.emit_to("main", "wallet-confirm-preview", json!({ "summary": app_description(summary), "detail": preview }));
+    let approved = native_confirm(app, text).await;
+    let _ = app.emit_to("main", "wallet-confirm-closed", json!({}));
+    if !approved || Instant::now() >= prepared.deadline {
+        return Err(if approved { "wallet_fee_expired" } else { "wallet_user_rejected" }.into());
     }
+    touch();
     send_prepared(&prepared).await
 }
 
 // ------------------------------------------------------- confirmation
 
-struct Pending {
-    id: String,
-    deadline: Instant,
-    responder: Option<tokio::sync::oneshot::Sender<bool>>,
-}
-
-fn register_confirmation(slot: &Mutex<Option<Pending>>, id: &str, deadline: Instant) -> Result<tokio::sync::oneshot::Receiver<bool>, String> {
-    let mut pending = slot.lock().map_err(|_| "wallet_confirm_unavailable")?;
-    if pending.is_some() { return Err("wallet_confirm_busy".into()); }
-    let (responder, receiver) = tokio::sync::oneshot::channel();
-    *pending = Some(Pending { id: id.to_owned(), deadline, responder: Some(responder) });
-    Ok(receiver)
-}
-
-/// Only the open request's id counts, only once, and only before its deadline.
-fn resolve_pending(slot: &Mutex<Option<Pending>>, id: &str, approved: bool, now: Instant) {
-    let Ok(mut pending) = slot.lock() else { return; };
-    let Some(pending) = pending.as_mut().filter(|p| p.id == id) else { return; };
-    let Some(responder) = pending.responder.take() else { return; };
-    let _ = responder.send(approved && now < pending.deadline);
-}
-
-fn clear_pending(slot: &Mutex<Option<Pending>>, id: &str) {
-    let mut pending = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.as_ref().is_some_and(|p| p.id == id) { *pending = None; }
-}
-
-async fn request_confirmation(app: &AppHandle, summary: &str, detail: &str) -> Result<bool, String> {
-    let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "wallet_confirm_unavailable")?.as_millis() as u64;
-    let deadline = Instant::now() + CONFIRM_TTL;
-    let id = uuid::Uuid::new_v4().to_string();
-    let rx = register_confirmation(&PENDING, &id, deadline)?;
-    let emitted = app.emit_to("main", "wallet-confirm-request", json!({ "id": id, "summary": summary, "detail": detail, "expiresAt": epoch_ms + CONFIRM_TTL.as_millis() as u64 }));
-    if emitted.is_err() {
-        clear_pending(&PENDING, &id);
-        return Err("wallet_confirm_unavailable".into());
-    }
-    let answer = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx).await;
-    clear_pending(&PENDING, &id);
-    let approved = matches!(answer, Ok(Ok(true))) && Instant::now() < deadline;
-    let _ = app.emit_to("main", "wallet-confirm-closed", json!({ "id": id }));
-    Ok(approved)
-}
-
-pub fn resolve_confirmation(id: &str, approved: bool) {
-    resolve_pending(&PENDING, id, approved, Instant::now());
+/// The operating system's own message box, owned by the main window. Its text and buttons come
+/// only from Rust; the page cannot see, press or answer it. Anything but OK refuses.
+async fn native_confirm(app: &AppHandle, text: String) -> bool {
+    use tauri::Manager;
+    let window = app.get_webview_window("main");
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("RealDEX — 署名の確認")
+            .set_description(format!("{text}\n\nOK を押すと署名して送信します。"))
+            .set_buttons(rfd::MessageButtons::OkCancel);
+        if let Some(window) = window.as_ref() { dialog = dialog.set_parent(window); }
+        matches!(dialog.show(), rfd::MessageDialogResult::Ok)
+    }).await.unwrap_or(false)
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use sha3::{Digest, Keccak256};
 use zeroize::Zeroizing;
 
 pub const PBKDF2_ROUNDS: u32 = 600_000;
-pub const MIN_PASSWORD_CHARS: usize = 8;
+pub const MIN_PASSWORD_CHARS: usize = 12;
 const VERSION: u32 = 1;
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -179,7 +179,7 @@ pub fn key_from_secret(secret: &str) -> Result<SigningKey, String> {
         let bytes = Zeroizing::new(unhex(body).ok_or("wallet_secret_invalid")?);
         return SigningKey::from_slice(&bytes).map_err(|_| "wallet_secret_invalid".into());
     }
-    let words: Vec<String> = trimmed.split_whitespace().map(str::to_lowercase).collect();
+    let words: Zeroizing<Vec<String>> = Zeroizing::new(trimmed.split_whitespace().map(str::to_lowercase).collect());
     if ![12, 15, 18, 21, 24].contains(&words.len()) {
         return Err("wallet_secret_invalid".into());
     }
@@ -203,15 +203,21 @@ pub fn write_new_file(path: &std::path::Path, sealed: &Sealed) -> Result<(), Str
     let dir = path.parent().ok_or("wallet_store_unavailable")?;
     std::fs::create_dir_all(dir).map_err(|_| "wallet_store_unavailable")?;
     let text = serde_json::to_string_pretty(sealed).map_err(|_| "wallet_store_failed")?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
         .open(path)
         .map_err(|error| if error.kind() == std::io::ErrorKind::AlreadyExists { "wallet_exists".to_string() } else { "wallet_store_unavailable".to_string() })?;
     file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| {
         let _ = std::fs::remove_file(path);
         "wallet_store_unavailable".to_string()
-    })
+    })?;
+    // Make the new directory entry durable too (Windows has no directory handle for this).
+    #[cfg(unix)]
+    std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|_| "wallet_store_unavailable".to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -260,6 +266,8 @@ mod tests {
         moved.ciphertext = hex(&flipped);
         assert_eq!(open(&moved, "correct horse").unwrap_err(), "wallet_password_wrong");
         assert_eq!(seal(&key, "short", 10).unwrap_err(), "wallet_password_too_short");
+        assert_eq!(seal(&key, "elevenchars", 10).unwrap_err(), "wallet_password_too_short", "12 characters at least");
+        assert!(seal(&key, "twelve chars", 10).is_ok());
     }
 
     #[test]
@@ -269,6 +277,8 @@ mod tests {
         let key = key_from_secret(HARDHAT_KEY).unwrap();
         assert_eq!(read_file(&path).unwrap(), None);
         write_new_file(&path, &seal(&key, "correct horse", 10).unwrap()).unwrap();
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains(&HARDHAT_KEY[2..]));
         assert_eq!(write_new_file(&path, &seal(&key, "other password", 10).unwrap()).unwrap_err(), "wallet_exists");

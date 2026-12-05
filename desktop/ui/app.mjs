@@ -42,10 +42,11 @@ export async function startApp({ document, invoke, listen, loadRealdex, createSw
 
   const wallet = createWalletView({ document, invoke, describeError, listTokens: tokenLister(loadRealdex), onChange: async () => { paintChip(await invoke("wallet_status").catch(() => null)); } });
   document.getElementById("wallet-view-root").replaceChildren(wallet.element);
-  const confirm = installConfirm({ document, invoke, listen });
+  const confirm = installConfirm({ document, listen });
+  const locked = listen("wallet-locked", async () => { paintChip(await wallet.refresh()); });
 
   paintChip(await wallet.refresh());
   show("swap");
-  await confirm.ready;
+  await Promise.all([confirm.ready, locked]);
   return { show, wallet, confirm };
 }

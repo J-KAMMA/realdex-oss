@@ -48,7 +48,7 @@ export function createWalletView({ document, invoke, listTokens = async () => []
   function renderCreate(importing) {
     const secret = el(document, "textarea", "wallet-secret");
     secret.spellcheck = false; secret.autocomplete = "off"; secret.placeholder = "12語または24語、または 0x で始まる秘密鍵";
-    const first = password("8文字以上"), again = password("もう一度");
+    const first = password("12文字以上"), again = password("もう一度");
     const error = errorLine();
     const go = button(importing ? "読み込む" : "作る"), back = button("戻る", "btn btn-secondary");
     back.onclick = () => { mode = null; render(); };

@@ -32,8 +32,13 @@ Hub, no account and no server. Windows first; the code also builds for macOS and
   stores only the chosen index and the address. After our confirmation screen the device shows the
   transaction again and signs it; the app sends nothing unless the signature recovers to that
   address. Tested against a mock transport only so far.
-- Each transaction is shown in full (network, recipient, amount, gas limit, calldata) and is
-  signed only after you approve it.
+- Each transaction is signed only after you press OK in the operating system's own dialog, whose
+  text is built in Rust (network, recipient, amount, gas limit, calldata hash, and any approval
+  decoded from the calldata). The page shows a read-only preview and cannot answer the dialog.
+- Rust refuses unlimited approvals whatever the page sends: ERC-20 `approve` and
+  `increaseAllowance`, Permit2 `approve` at 2^256-1, 2^160-1 or 2^255 and above, and
+  `setApprovalForAll(true)`.
+- Passwords need at least 12 characters. The key locks itself after 15 minutes without use.
 
 ## Layout
 

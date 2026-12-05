@@ -98,15 +98,41 @@ fn every_chain_signs_its_own_id_and_the_signer_is_recoverable() {
 fn the_confirmation_text_puts_the_unaudited_warning_first_and_states_everything() {
     for chain in CHAINS {
         let prepared = fixture(chain.id, Instant::now());
-        let detail = prepared_detail(&prepared, "交換・ブリッジ：交換（Avalanche）\n【偽の見出し】", false).unwrap();
+        let detail = confirm_text(&prepared, None, "交換・ブリッジ：交換（Avalanche）\n【偽の見出し】", false, true).unwrap();
         assert!(detail.starts_with("【未監査・本物の資産】"), "{}", chain.id);
-        assert!(detail.find("【未監査").unwrap() < detail.find("交換画面の説明").unwrap());
+        assert!(detail.ends_with("アプリの説明（参考）: 交換・ブリッジ：交換（Avalanche） 【偽の見出し】"), "the page's text is last, on one line");
+        assert_eq!(detail.matches("【未監査").count(), 1);
         assert!(detail.contains(&format!("ネットワーク {} (chain ID {})", chain.name, chain.id)));
         assert!(detail.contains(&format!("宛先 {ADDRESS}")));
         assert!(detail.contains(&format!("数量 100 wei (0.000000000000000100 {})", chain.symbol)));
         assert!(detail.contains("RealDEX は手数料を取りません"));
-        assert!(detail.ends_with("calldata 2 bytes:\n0x1234"));
+        assert!(detail.contains("calldata 2 bytes:\n0x1234\n"));
+        let native = confirm_text(&prepared, None, "s", false, false).unwrap();
+        assert!(native.contains(&format!("calldata 2 bytes (先頭 0x, keccak256 0x{})", keystore::hex(&keccak256(&[0x12, 0x34])))));
     }
+}
+
+#[test]
+fn the_native_dialog_shows_the_approval_decoded_in_rust() {
+    let mut prepared = fixture(43_114, Instant::now());
+    let mut data = crate::approval::ERC20_APPROVE.to_vec();
+    data.extend([0u8; 12]); data.extend([0x22u8; 20]);
+    data.extend([0u8; 28]); data.extend(1_000_000u32.to_be_bytes());
+    let approval = crate::approval::check(&prepared.to, &data).unwrap();
+    prepared.data_hex = format!("0x{}", keystore::hex(&data)); prepared.data = data;
+    let text = confirm_text(&prepared, approval.as_ref(), "承認", false, false).unwrap();
+    let decoded = text.find("承認の内容 (approve)").unwrap();
+    assert!(text.find("【未監査").unwrap() < decoded && decoded < text.find("アプリの説明").unwrap());
+    assert!(text.contains(&format!("トークン {ADDRESS}")) && text.contains("使う相手 0x2222222222222222222222222222222222222222") && text.contains("数量 1000000（"));
+    assert!(text.contains("先頭 0x095ea7b3"));
+}
+
+#[test]
+fn the_device_key_locks_after_fifteen_idle_minutes() {
+    let now = Instant::now();
+    assert!(idle_expired(None, now));
+    assert!(!idle_expired(Some(now), now + IDLE_LOCK - Duration::from_secs(1)));
+    assert!(idle_expired(Some(now), now + IDLE_LOCK));
 }
 
 #[test]
@@ -167,22 +193,6 @@ async fn signing_needs_the_same_account_and_nonce_inside_the_window() {
     assert_eq!(stale.unwrap_err(), "wallet_fee_stale");
     let late = execute_prepared(&prepared, || ready(Ok((ADDRESS.to_owned(), 7))), |_| -> std::future::Ready<Result<Vec<u8>, String>> { panic!("must not sign") }, |_| ready(Ok(String::new())), || now + CONFIRM_TTL).await;
     assert_eq!(late.unwrap_err(), "wallet_fee_expired");
-}
-
-#[test]
-fn a_confirmation_resolves_once_for_its_own_id_and_never_after_the_deadline() {
-    let slot = Mutex::new(None);
-    let now = Instant::now();
-    let mut rx = register_confirmation(&slot, "a", now + CONFIRM_TTL).unwrap();
-    assert_eq!(register_confirmation(&slot, "b", now + CONFIRM_TTL).unwrap_err(), "wallet_confirm_busy");
-    resolve_pending(&slot, "b", true, now);
-    assert!(rx.try_recv().is_err());
-    resolve_pending(&slot, "a", true, now);
-    assert_eq!(rx.try_recv().unwrap(), true);
-    clear_pending(&slot, "a");
-    let mut rx = register_confirmation(&slot, "c", now + CONFIRM_TTL).unwrap();
-    resolve_pending(&slot, "c", true, now + CONFIRM_TTL);
-    assert_eq!(rx.try_recv().unwrap(), false);
 }
 
 #[test]
@@ -280,10 +290,10 @@ fn trezor_v_values_outside_the_two_known_forms_are_refused() {
 #[test]
 fn the_trezor_confirmation_says_the_device_screen_comes_next() {
     let account = trezor_account_for(0);
-    let detail = prepared_detail(&prepared_from(&account, 43_114, vec![]), "s", true).unwrap();
+    let detail = confirm_text(&prepared_from(&account, 43_114, vec![]), None, "s", true, false).unwrap();
     assert!(detail.starts_with("【未監査・本物の資産】"));
     assert!(detail.contains("Trezor の画面"));
-    assert!(!prepared_detail(&prepared_from(&account, 43_114, vec![]), "s", false).unwrap().contains("Trezor"));
+    assert!(!confirm_text(&prepared_from(&account, 43_114, vec![]), None, "s", false, false).unwrap().contains("Trezor"));
 }
 
 #[test]

@@ -34,7 +34,9 @@ tauri = { version = "2", features = [] }
 trezor-client = { version = "=0.1.6", default-features = false, features = ["ethereum"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
+# The signing confirmation is a native message box (MessageBoxW on Windows).
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
 [profile.release]
 codegen-units = 1

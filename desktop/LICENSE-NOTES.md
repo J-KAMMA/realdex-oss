@@ -10,7 +10,7 @@ The RealDEX desktop app is licensed AGPL-3.0-only (see `../LICENSE`).
 | `ui/logos/*.svg` | spothq/cryptocurrency-icons, unmodified (see `ui/logos/SOURCES.md`) | CC0-1.0 (`ui/logos/LICENSE.md`) |
 | `ui/realdex-tokens.mjs` | Generated from the Uniswap default token list plus a short supplement | GPL-3.0-or-later (data) |
 | `ui/realdex.mjs` | Bundle of `engine/` and ethers 6 (MIT) | AGPL-3.0-only (engine), MIT (ethers) |
-| Rust dependencies (Tauri, k256, aes-gcm, pbkdf2, bip39, reqwest, rusb and others) | crates.io | MIT and/or Apache-2.0 (bip39, trezor-client: CC0-1.0) |
+| Rust dependencies (Tauri, k256, aes-gcm, pbkdf2, bip39, reqwest, rusb, rfd and others) | crates.io | MIT and/or Apache-2.0 (bip39, trezor-client: CC0-1.0) |
 | libusb, built from source by libusb1-sys and linked into the binary (Trezor over USB) | libusb.info | LGPL-2.1-or-later; the complete source of this app is public, so the binary can be rebuilt against a modified libusb |
 
 The icon in `src-tauri/icons/` is drawn for this app (`source.svg`).

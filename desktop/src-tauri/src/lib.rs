@@ -4,6 +4,7 @@
 //! request goes through `realdex_fetch`, which reaches only the hosts in `ui/realdex-hosts.json`.
 //! The window cannot navigate anywhere else. There is no server, account, telemetry or fee.
 
+mod approval;
 mod keystore;
 mod realdex_fetch;
 mod trezor;
@@ -24,6 +25,9 @@ fn is_app_url(url: &tauri::Url) -> bool {
     }
 }
 
+/// Passwords and secrets arrive in buffers that are wiped when dropped.
+type Secret = zeroize::Zeroizing<String>;
+
 fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> impl std::future::Future<Output = Result<T, String>> {
     async move { tauri::async_runtime::spawn_blocking(work).await.map_err(|_| "wallet_busy".to_string())? }
 }
@@ -35,19 +39,19 @@ fn wallet_status(window: tauri::Webview) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-async fn wallet_create(window: tauri::Webview, password: String) -> Result<serde_json::Value, String> {
+async fn wallet_create(window: tauri::Webview, password: Secret) -> Result<wallet::Created, String> {
     require_app_origin(&window)?;
     blocking(move || wallet::create(&password)).await
 }
 
 #[tauri::command]
-async fn wallet_import(window: tauri::Webview, secret: String, password: String) -> Result<serde_json::Value, String> {
+async fn wallet_import(window: tauri::Webview, secret: Secret, password: Secret) -> Result<serde_json::Value, String> {
     require_app_origin(&window)?;
     blocking(move || wallet::import(&secret, &password)).await
 }
 
 #[tauri::command]
-async fn wallet_unlock(window: tauri::Webview, password: String) -> Result<serde_json::Value, String> {
+async fn wallet_unlock(window: tauri::Webview, password: Secret) -> Result<serde_json::Value, String> {
     require_app_origin(&window)?;
     blocking(move || wallet::unlock(&password)).await
 }
@@ -60,7 +64,7 @@ fn wallet_lock(window: tauri::Webview) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn wallet_remove(window: tauri::Webview, password: String) -> Result<(), String> {
+async fn wallet_remove(window: tauri::Webview, password: Secret) -> Result<(), String> {
     require_app_origin(&window)?;
     blocking(move || wallet::remove(&password)).await
 }
@@ -105,13 +109,6 @@ fn wallet_use_device_key(window: tauri::Webview) -> Result<serde_json::Value, St
     wallet::use_device_key()
 }
 
-#[tauri::command]
-fn wallet_confirm_respond(window: tauri::Webview, id: String, approved: bool) -> Result<(), String> {
-    require_app_origin(&window)?;
-    wallet::resolve_confirmation(&id, approved);
-    Ok(())
-}
-
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -123,6 +120,17 @@ pub fn run() {
                 .on_navigation(|url| is_app_url(url))
                 .disable_drag_drop_handler()
                 .build()?;
+            // Lock the device key after 15 minutes without use, and tell the page.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                use tauri::Emitter;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    if wallet::expire_if_idle(std::time::Instant::now()) {
+                        let _ = handle.emit_to("main", "wallet-locked", ());
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -136,7 +144,6 @@ pub fn run() {
             wallet_select_chain,
             wallet_balance,
             wallet_send_contract,
-            wallet_confirm_respond,
             trezor_accounts,
             trezor_use,
             wallet_use_device_key,
