@@ -1,0 +1,66 @@
+/* Semantic colour, size and type tokens for the RealDEX desktop app. Light and dark.
+   Components use only these names; raw colours live in this file and nowhere else. */
+:root {
+  color-scheme: light dark;
+
+  --bg: #f6f4ef;
+  --panel: #ffffff;
+  --content-nested: #f1eee7;
+  --text: #1d1f22;
+  --muted: #646a72;
+  --line: #ddd8cd;
+  --hair: #e6e1d7;
+  --selected: #e6edf6;
+  --emphasis: #1f5fae;
+  --on-emphasis: #ffffff;
+  --focus: #1f5fae;
+  --positive: #1f7a46;
+  --warning-text: #8a5a00;
+  --warning-bg: #fbf2dc;
+  --danger: #b3261e;
+  --danger-bg: #fbe7e5;
+  --scrim: rgb(20 22 26 / 0.45);
+
+  --ds-btn-primary-bg: var(--emphasis);
+  --ds-btn-primary-fg: var(--on-emphasis);
+  --ds-btn-primary-line: transparent;
+  --btn-secondary-bg: var(--content-nested);
+  --btn-secondary-fg: var(--text);
+
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  --ds-radius-pill: 999px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --type-caption: 12.5px;
+  --type-body: 14.5px;
+  --type-title: 20px;
+  --font-ui: "Segoe UI", "Yu Gothic UI", "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, "SFMono-Regular", Menlo, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #131416;
+    --panel: #1c1e21;
+    --content-nested: #25282c;
+    --text: #eceae5;
+    --muted: #a2a7ae;
+    --line: #33373c;
+    --hair: #2c3034;
+    --selected: #24344a;
+    --emphasis: #6ea8f2;
+    --on-emphasis: #0d1520;
+    --focus: #8bbcf6;
+    --positive: #6cc58f;
+    --warning-text: #e8b85a;
+    --warning-bg: #2f2716;
+    --danger: #f08a80;
+    --danger-bg: #3a1f1c;
+    --scrim: rgb(0 0 0 / 0.6);
+  }
+}

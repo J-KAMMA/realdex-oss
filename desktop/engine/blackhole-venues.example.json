@@ -1,0 +1,15 @@
+{
+  "schema": "realdex.blackhole-venues.v1",
+  "venues": [
+    {
+      "id": "avax-blackhole-v2",
+      "label": "Blackhole · Avalanche",
+      "kind": "blackhole-v2",
+      "chainId": 43114,
+      "rpcs": ["https://avalanche-c-chain-rpc.publicnode.com", "https://avalanche.drpc.org", "https://avax.api.pocket.network", "https://api.avax.network/ext/bc/C/rpc"],
+      "router": "0x9EED160D7D8253DeC1A2A512e504DE5E7ff3C111",
+      "factory": "0xfE926062Fb99CA5653080d6C14fE945Ad68c265C",
+      "helper": "0xB603a73eb0E8713b87F957051D5128548bCA37d7"
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "schema": "realdex.curve-venues.v1",
+  "venues": [
+    {
+      "id": "eth-curve",
+      "label": "Curve · Ethereum",
+      "kind": "curve",
+      "chainId": 1,
+      "rpcs": ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://eth.rpc.blxrbdn.com", "https://ethereum.reth.rs/rpc"],
+      "registries": ["0xF98B45FA17DE75FB1aD0e7aFD971b0ca00e379fC", "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf", "0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F", "0x0c0e5f2fF0ff18a3be9b835635039256dC4B4963"]
+    },
+    {
+      "id": "op-curve",
+      "label": "Curve · Optimism",
+      "kind": "curve",
+      "chainId": 10,
+      "rpcs": ["https://optimism-rpc.publicnode.com", "https://mainnet.optimism.io", "https://1rpc.io/op"],
+      "registries": ["0x5eeE3091f747E60a045a2E715a4c71e600e31F6E", "0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F", "0xc6C09471Ee39C7E30a067952FcC89c8922f9Ab53", "0x2db0E83599a91b508Ac268a6197b8B14F5e72840", "0xC5cfaDA84E902aD92DD40194f0883ad49639b023"]
+    },
+    {
+      "id": "polygon-curve",
+      "label": "Curve · Polygon",
+      "kind": "curve",
+      "chainId": 137,
+      "rpcs": ["https://polygon-bor-rpc.publicnode.com", "https://polygon.drpc.org", "https://rpc-mainnet.matic.quiknode.pro", "https://1rpc.io/matic"],
+      "registries": ["0x1764ee18e8B3ccA4787249Ceb249356192594585", "0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F", "0x722272D36ef0Da72FF51c5A65Db7b870E2e8D4ee", "0x094d12e5b541784701FD8d65F11fc0598FBC6332", "0xE5De15A9C9bBedb4F5EC13B131E61245f2983A69"]
+    },
+    {
+      "id": "base-curve",
+      "label": "Curve · Base",
+      "kind": "curve",
+      "chainId": 8453,
+      "rpcs": ["https://base-rpc.publicnode.com", "https://base.drpc.org", "https://mainnet.base.org"],
+      "registries": ["0xd2002373543Ce3527023C75e7518C274A51ce712", "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F", "0xA5961898870943c68037F6848d2D866Ed2016bcB", "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336"]
+    },
+    {
+      "id": "arb-curve",
+      "label": "Curve · Arbitrum",
+      "kind": "curve",
+      "chainId": 42161,
+      "rpcs": ["https://arb1.arbitrum.io/rpc", "https://arbitrum.drpc.org", "https://arbitrum-one-rpc.publicnode.com"],
+      "registries": ["0x9AF14D26075f142eb3F292D5065EB3faa646167b", "0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F", "0xbC0797015fcFc47d9C1856639CaE50D0e69FbEE8", "0xb17b674D9c5CB2e441F8e196a2f048A81355d031", "0x445FE580eF8d70FF569aB36e80c647af338db351"]
+    },
+    {
+      "id": "avax-curve",
+      "label": "Curve · Avalanche",
+      "kind": "curve",
+      "chainId": 43114,
+      "rpcs": ["https://avalanche-c-chain-rpc.publicnode.com", "https://avalanche.drpc.org", "https://avax.api.pocket.network", "https://api.avax.network/ext/bc/C/rpc"],
+      "registries": ["0x1764ee18e8B3ccA4787249Ceb249356192594585", "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf", "0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F", "0x3d6cB2F6DcF47CDd9C13E4e3beAe9af041d8796a", "0xb17b674D9c5CB2e441F8e196a2f048A81355d031", "0x8474DdbE98F5aA3179B3B3F5942D724aFcdec9f6"]
+    }
+  ]
+}

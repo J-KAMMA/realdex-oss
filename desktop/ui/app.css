@@ -1,0 +1,82 @@
+/* Layout of the RealDEX desktop app. Colours come only from tokens.css. */
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--text); font-family: var(--font-ui); font-size: var(--type-body); line-height: 1.5; }
+button, input, select, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.mono { font-family: var(--font-mono); }
+
+.app-bar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: var(--space-4); padding: var(--space-2) var(--space-6); background: var(--bg); border-bottom: 1px solid var(--hair); }
+.app-brand { font-weight: 700; font-size: 17px; letter-spacing: .02em; }
+.app-tabs { display: flex; gap: var(--space-1); }
+.app-tab { height: 36px; padding: 0 var(--space-4); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-weight: 600; cursor: pointer; }
+.app-tab[aria-selected="true"] { background: var(--selected); color: var(--text); }
+.app-wallet-chip { margin-left: auto; display: inline-flex; align-items: center; gap: var(--space-2); height: 34px; padding: 0 var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-pill); background: var(--panel); color: var(--text); font-size: var(--type-caption); cursor: pointer; }
+.app-main { padding: var(--space-6); }
+.view { margin: 0 auto; max-width: 1160px; }
+#view-wallet { max-width: 440px; }
+
+.btn { min-height: 36px; padding: 0 var(--space-4); border: 1px solid transparent; border-radius: var(--radius-pill); cursor: pointer; font-weight: 600; }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn-primary { background: var(--ds-btn-primary-bg); color: var(--ds-btn-primary-fg); }
+.btn-secondary { background: var(--btn-secondary-bg); color: var(--btn-secondary-fg); border-color: var(--line); }
+.btn-danger { background: transparent; color: var(--danger); border-color: var(--danger); }
+.wallet-note { margin: 0; color: var(--muted); font-size: var(--type-caption); }
+.wallet-mainnet-warning { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--warning-bg); color: var(--warning-text); font-size: var(--type-caption); }
+.wallet-chain-mark { place-items: center; border-radius: 50%; background: var(--content-nested); color: var(--muted); font-size: 10px; font-weight: 700; overflow: hidden; }
+.wallet-chain-mark img { width: 100%; height: 100%; }
+.rail-wallet-sheet { display: flex; flex-direction: column; gap: var(--space-3); }
+.rail-wallet-label { font-size: var(--type-title); }
+
+/* The swap card (rules from Hub Desktop's desktop-shell.css, scoped to this app's root). */
+#swap-view-root .rail-wallet-field { display: grid; gap: var(--space-1); font-size: var(--type-caption); letter-spacing: .1em; color: var(--muted); }
+#swap-view-root .rail-wallet-input { width: 100%; height: 36px; padding: 0 2px; border: 0; border-bottom: 1px solid var(--hair); border-radius: 0; background: transparent; color: var(--text); font-size: var(--type-body); outline: none; }
+#swap-view-root .rail-wallet-input:focus { border-bottom-color: var(--emphasis); }
+#swap-view-root .rail-swap-select { appearance: auto; cursor: pointer; }
+#swap-view-root .rail-swap-search, #swap-view-root .rail-swap-run { height: 40px; margin-top: var(--space-2); border-radius: var(--radius-pill); font-weight: 700; letter-spacing: .08em; }
+#swap-view-root .rail-swap-run { border: 0; background: var(--ds-btn-primary-bg); color: var(--ds-btn-primary-fg); box-shadow: inset 0 0 0 1px var(--ds-btn-primary-line); }
+#swap-view-root .rail-swap-search:disabled, #swap-view-root .rail-swap-run:disabled { opacity: .5; }
+#swap-view-root .rail-swap-candidates { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+#swap-view-root .rail-swap-candidate { display: grid; grid-template-columns: auto 1fr auto; grid-template-areas: "pick name time" "pick out out" "pick impact impact"; column-gap: var(--space-2); align-items: center; padding: var(--space-2) 0; border-bottom: 1px solid var(--hair); font-size: var(--type-caption); color: var(--text); cursor: pointer; }
+#swap-view-root .rail-swap-candidate input { grid-area: pick; }
+#swap-view-root .rail-swap-candidate-name { grid-area: name; }
+#swap-view-root .rail-swap-candidate-time { grid-area: time; color: var(--muted); }
+#swap-view-root .rail-swap-candidate-impact { grid-area: impact; font-size: var(--type-caption); color: var(--muted); }
+#swap-view-root .rail-swap-candidate-out { grid-area: out; font-variant-numeric: tabular-nums; font-weight: 700; }
+#swap-view-root .rail-swap-warning { margin: 0; padding: 0; border: 0; background: none; font-size: var(--type-caption); line-height: 1.6; color: var(--muted); }
+#swap-view-root .rail-swap-progress:empty { display: none; }
+#swap-view-root .rail-swap-paste { display: grid; gap: var(--space-2); font-size: var(--type-caption); color: var(--muted); }
+#swap-view-root .rail-swap-paste > summary { cursor: pointer; }
+#swap-view-root .rail-swap-paste-buttons { display: flex; gap: var(--space-2); }
+#swap-view-root .rail-swap-add { flex: 1 1 0; height: 32px; border-radius: var(--radius-pill); font-size: var(--type-caption); }
+#swap-view-root .rail-swap-paste-note:empty { display: none; }
+#swap-view-root .rail-swap-unverified { margin: 0; padding: 0; border: 0; background: none; font-size: var(--type-caption); line-height: 1.6; overflow-wrap: anywhere; }
+.swap-need-wallet { display: flex; flex-direction: column; align-items: center; gap: var(--space-3); padding: 64px 0; }
+
+/* Wallet screen: network, account, balance, actions (top to bottom). */
+.wallet-screen { display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-6); border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--panel); }
+.wallet-row { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.wallet-row > .grow { flex: 1; min-width: 0; }
+.wallet-select, .wallet-input, .wallet-secret { width: 100%; min-height: 40px; padding: var(--space-2) var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--content-nested); }
+.wallet-secret { min-height: 88px; resize: vertical; font-family: var(--font-mono); }
+.wallet-field { display: grid; gap: var(--space-1); font-size: var(--type-caption); color: var(--muted); }
+.wallet-address { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--type-caption); }
+.wallet-balance { text-align: center; padding: var(--space-4) 0; }
+.wallet-balance-amount { font-size: 32px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.wallet-actions { display: flex; gap: var(--space-2); }
+.wallet-actions > .btn { flex: 1; }
+.wallet-error { margin: 0; color: var(--danger); font-size: var(--type-caption); }
+.wallet-error:empty { display: none; }
+.wallet-phrase { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-2); margin: 0; padding: var(--space-3); border-radius: var(--radius-md); background: var(--content-nested); list-style: none; counter-reset: word; font-family: var(--font-mono); }
+.wallet-phrase li { counter-increment: word; }
+.wallet-phrase li::before { content: counter(word) ". "; color: var(--muted); }
+.wallet-forget > summary { cursor: pointer; color: var(--muted); font-size: var(--type-caption); }
+.wallet-forget[open] { display: grid; gap: var(--space-2); }
+
+/* Signing confirmation. */
+.confirm { width: min(720px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--panel); color: var(--text); }
+.confirm::backdrop { background: var(--scrim); }
+.confirm-body { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-6); }
+.confirm-title { margin: 0; font-size: var(--type-title); }
+.confirm-detail { max-height: 50vh; margin: 0; padding: var(--space-3); overflow: auto; border-radius: var(--radius-md); background: var(--content-nested); font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }

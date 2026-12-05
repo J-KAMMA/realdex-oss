@@ -1,0 +1,355 @@
+{
+  "schema": "realdex.clamm-venues.v1",
+  "venues": [
+    {
+      "id": "avax-sushi-v3",
+      "label": "SushiSwap V3 · Avalanche",
+      "kind": "clamm",
+      "style": "fee-v1",
+      "chainId": 43114,
+      "rpcs": [
+        "https://avalanche-c-chain-rpc.publicnode.com",
+        "https://avalanche.drpc.org",
+        "https://avax.api.pocket.network",
+        "https://api.avax.network/ext/bc/C/rpc"
+      ],
+      "factory": "0x3e603C14aF37EBdaD31709C4f848Fc6aD5BEc715",
+      "quoter": "0xb1E835Dc2785b52265711e17fCCb0fd018226a6e",
+      "router": "0x8E4638eefee96732C56291fBF48bBB98725c6b31",
+      "params": [
+        100,
+        500,
+        3000,
+        10000
+      ]
+    },
+    {
+      "id": "arb-sushi-v3",
+      "label": "SushiSwap V3 · Arbitrum",
+      "kind": "clamm",
+      "style": "fee-v1",
+      "chainId": 42161,
+      "rpcs": [
+        "https://arb1.arbitrum.io/rpc",
+        "https://arbitrum.drpc.org",
+        "https://arbitrum-one-rpc.publicnode.com"
+      ],
+      "factory": "0x1af415a1EbA07a4986a52B6f2e7dE7003D82231e",
+      "quoter": "0x0524E833cCD057e4d7A296e3aaAb9f7675964Ce1",
+      "router": "0x8A21F6768C1f8075791D08546Dadf6daA0bE820c",
+      "params": [
+        100,
+        500,
+        3000,
+        10000
+      ]
+    },
+    {
+      "id": "base-sushi-v3",
+      "label": "SushiSwap V3 · Base",
+      "kind": "clamm",
+      "style": "fee-v1",
+      "chainId": 8453,
+      "rpcs": [
+        "https://base-rpc.publicnode.com",
+        "https://base.drpc.org",
+        "https://mainnet.base.org"
+      ],
+      "factory": "0xc35DADB65012eC5796536bD9864eD8773aBc74C4",
+      "quoter": "0xb1E835Dc2785b52265711e17fCCb0fd018226a6e",
+      "router": "0xFB7eF66a7e61224DD6FcD0D7d9C3be5C8B049b9f",
+      "params": [
+        100,
+        500,
+        3000,
+        10000
+      ]
+    },
+    {
+      "id": "polygon-sushi-v3",
+      "label": "SushiSwap V3 · Polygon",
+      "kind": "clamm",
+      "style": "fee-v1",
+      "chainId": 137,
+      "rpcs": [
+        "https://polygon-bor-rpc.publicnode.com",
+        "https://polygon.drpc.org",
+        "https://rpc-mainnet.matic.quiknode.pro",
+        "https://1rpc.io/matic"
+      ],
+      "factory": "0x917933899c6a5F8E37F31E19f92CdBFF7e8FF0e2",
+      "quoter": "0xb1E835Dc2785b52265711e17fCCb0fd018226a6e",
+      "router": "0x0aF89E1620b96170e2a9D0b68fEebb767eD044c3",
+      "params": [
+        100,
+        500,
+        3000,
+        10000
+      ]
+    },
+    {
+      "id": "polygon-ramses-cl",
+      "label": "Ramses CL · Polygon",
+      "kind": "clamm",
+      "style": "ramses",
+      "chainId": 137,
+      "rpcs": [
+        "https://polygon-bor-rpc.publicnode.com",
+        "https://polygon.drpc.org",
+        "https://rpc-mainnet.matic.quiknode.pro",
+        "https://1rpc.io/matic"
+      ],
+      "factory": "0x2Bef16A0081565E72100D73CBe19B1Bd2d802380",
+      "quoter": "0x3c4532424Eb018013595e4960Fd3de5397B6f571",
+      "router": "0xdcD5F77697914E27f56FD263EF82923C8524AbAc",
+      "params": [
+        1,
+        5,
+        10,
+        50,
+        100,
+        200
+      ]
+    },
+    {
+      "id": "op-sushi-v3",
+      "label": "SushiSwap V3 · Optimism",
+      "kind": "clamm",
+      "style": "fee-v1",
+      "chainId": 10,
+      "rpcs": [
+        "https://optimism-rpc.publicnode.com",
+        "https://mainnet.optimism.io",
+        "https://1rpc.io/op"
+      ],
+      "factory": "0x9c6522117e2ed1fE5bdb72bb0eD5E3f2bdE7DBe0",
+      "quoter": "0xb1E835Dc2785b52265711e17fCCb0fd018226a6e",
+      "router": "0x8c32Fd078B89Eccb06B40289A539D84A4aA9FDA6",
+      "params": [
+        100,
+        500,
+        3000,
+        10000
+      ]
+    },
+    {
+      "id": "eth-sushi-v3",
+      "label": "SushiSwap V3 · Ethereum",
+      "kind": "clamm",
+      "style": "fee-v1",
+      "chainId": 1,
+      "rpcs": [
+        "https://ethereum-rpc.publicnode.com",
+        "https://eth.drpc.org",
+        "https://eth.rpc.blxrbdn.com",
+        "https://ethereum.reth.rs/rpc"
+      ],
+      "factory": "0xbACEB8eC6b9355Dfc0269C18bac9d6E2Bdc29C4F",
+      "quoter": "0x64e8802FE490fa7cc61d3463958199161Bb608A7",
+      "router": "0x2E6cd2d30aa43f40aa81619ff4b6E0a41479B13F",
+      "params": [
+        100,
+        500,
+        3000,
+        10000
+      ]
+    },
+    {
+      "id": "linea-sushi-v3",
+      "label": "SushiSwap V3 · Linea",
+      "kind": "clamm",
+      "style": "fee-v1",
+      "chainId": 59144,
+      "rpcs": [
+        "https://rpc.linea.build",
+        "https://linea-rpc.publicnode.com",
+        "https://1rpc.io/linea"
+      ],
+      "factory": "0xc35DADB65012eC5796536bD9864eD8773aBc74C4",
+      "quoter": "0xFB7eF66a7e61224DD6FcD0D7d9C3be5C8B049b9f",
+      "router": "0xb1E835Dc2785b52265711e17fCCb0fd018226a6e",
+      "params": [
+        100,
+        500,
+        3000,
+        10000
+      ]
+    },
+    {
+      "id": "linea-nile-cl",
+      "label": "Nile CL · Linea",
+      "kind": "clamm",
+      "style": "fee-v1",
+      "chainId": 59144,
+      "rpcs": [
+        "https://rpc.linea.build",
+        "https://linea-rpc.publicnode.com",
+        "https://1rpc.io/linea"
+      ],
+      "factory": "0xAAA32926fcE6bE95ea2c51cB4Fcb60836D320C42",
+      "quoter": "0xAAAEA10b0e6FBe566FE27c3A023DC5D8cA6Bca3d",
+      "router": "0xAAAE99091Fbb28D400029052821653C1C752483B",
+      "params": [
+        100,
+        250,
+        3000,
+        10000
+      ]
+    },
+    {
+      "id": "avax-pharaoh-cl",
+      "label": "Pharaoh CL · Avalanche",
+      "kind": "clamm",
+      "style": "ramses",
+      "chainId": 43114,
+      "rpcs": [
+        "https://avalanche-c-chain-rpc.publicnode.com",
+        "https://avalanche.drpc.org",
+        "https://avax.api.pocket.network",
+        "https://api.avax.network/ext/bc/C/rpc"
+      ],
+      "factory": "0xAE6E5c62328ade73ceefD42228528b70c8157D0d",
+      "quoter": "0xB7297301b7CC659BB96D51754643A0Df6eEA2138",
+      "router": "0xc8B8fCbDb5C019D7802fFb0b39603395D7d3915c",
+      "params": [
+        1,
+        5,
+        10,
+        50,
+        100,
+        200
+      ]
+    },
+    {
+      "id": "linea-etherex-cl",
+      "label": "Etherex CL · Linea",
+      "kind": "clamm",
+      "style": "ramses",
+      "chainId": 59144,
+      "rpcs": [
+        "https://rpc.linea.build",
+        "https://linea-rpc.publicnode.com",
+        "https://1rpc.io/linea"
+      ],
+      "factory": "0xAe334f70A7FC44FCC2df9e6A37BC032497Cf80f1",
+      "quoter": "0xE660C95E17884b6C81B01445EFC24556f8ABa037",
+      "router": "0x8BE024b5c546B5d45CbB23163e1a4dca8fA5052A",
+      "params": [
+        1,
+        5,
+        10,
+        50,
+        100,
+        200
+      ]
+    },
+    {
+      "id": "arb-camelot-v3",
+      "label": "Camelot V3 · Arbitrum",
+      "kind": "clamm",
+      "style": "algebra",
+      "chainId": 42161,
+      "rpcs": [
+        "https://arb1.arbitrum.io/rpc",
+        "https://arbitrum.drpc.org",
+        "https://arbitrum-one-rpc.publicnode.com"
+      ],
+      "factory": "0x1a3c9B1d2F0529D97f2afC5136Cc23e58f1FD35B",
+      "quoter": "0x0Fc73040b26E9bC8514fA028D998E73A254Fa76E",
+      "router": "0x1F721E2E82F6676FCE4eA07A5958cF098D339e18",
+      "params": []
+    },
+    {
+      "id": "polygon-quickswap-v3",
+      "label": "QuickSwap V3 · Polygon",
+      "kind": "clamm",
+      "style": "algebra",
+      "chainId": 137,
+      "rpcs": [
+        "https://polygon-bor-rpc.publicnode.com",
+        "https://polygon.drpc.org",
+        "https://rpc-mainnet.matic.quiknode.pro",
+        "https://1rpc.io/matic"
+      ],
+      "factory": "0x411b0fAcC3489691f28ad58c47006AF5E3Ab3A28",
+      "quoter": "0xa15F0D7377B2A0C0c10db057f641beD21028FC89",
+      "router": "0xf5b509bB0909a69B1c207E495f687a596C168E12",
+      "params": []
+    },
+    {
+      "id": "linea-lynex-v3",
+      "label": "Lynex V3 · Linea",
+      "kind": "clamm",
+      "style": "algebra-struct",
+      "chainId": 59144,
+      "rpcs": [
+        "https://rpc.linea.build",
+        "https://linea-rpc.publicnode.com",
+        "https://1rpc.io/linea"
+      ],
+      "factory": "0x622b2c98123D303ae067DB4925CD6282B3A08D0F",
+      "quoter": "0xcE829655b864E56fc34B783874cf9590053A0640",
+      "router": "0x3921e8cb45B17fC029A0a6dE958330ca4e583390",
+      "params": []
+    },
+    {
+      "id": "avax-pangolin-v3",
+      "label": "Pangolin V3 · Avalanche",
+      "kind": "clamm",
+      "style": "fee-dyn",
+      "chainId": 43114,
+      "rpcs": [
+        "https://avalanche-c-chain-rpc.publicnode.com",
+        "https://avalanche.drpc.org",
+        "https://avax.api.pocket.network",
+        "https://api.avax.network/ext/bc/C/rpc"
+      ],
+      "factory": "0x1128F23D0bc0A8396E9FBC3c0c68f5EA228B8256",
+      "quoter": "0xA86522CCc412dBC4FA10991900FE46De95983822",
+      "router": "0x5485A0751a249225D3bA2f6f296551507e22547f",
+      "params": [
+        100,
+        500,
+        2500
+      ]
+    },
+    {
+      "id": "avax-blackhole-cl",
+      "label": "Blackhole CL · Avalanche",
+      "kind": "clamm",
+      "style": "algebra-integral",
+      "chainId": 43114,
+      "rpcs": [
+        "https://avalanche-c-chain-rpc.publicnode.com",
+        "https://avalanche.drpc.org",
+        "https://avax.api.pocket.network",
+        "https://api.avax.network/ext/bc/C/rpc"
+      ],
+      "factory": "0x512eb749541B7cf294be882D636218c84a5e9E5F",
+      "quoter": "0x3e182bcf14Be6142b9217847ec1112e3c39Eb689",
+      "router": "0xaBfc48e8BED7b26762745f3139555F320119709d",
+      "params": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9
+      ],
+      "deployers": [
+        "0x43c4b7BD4C173992C6711c631859A2EAC84BF8Db",
+        "0x48b1d49fB891bAb3543Db6e902cC54726A133acE",
+        "0x14E4E36f70ff06DC874F0e827B174ced91e51Cc8",
+        "0x5ef3876cA93b93c9BcfD637783Ed99412b1efF43",
+        "0x0AFf494476Dc74CF7BB5Dd005c2B1fE7Be76efA2",
+        "0xDcFccf2e8c4EfBba9127B80eAc76c5A122125d29",
+        "0x58b05074D52D1a84D8FfDAddA3c1b652e8C56994",
+        "0xf9221dE143A0E57c324bF2a0f281e605e845D767",
+        "0x5D433A94A4a2aA8f9AA34D8D15692Dc2E9960584"
+      ]
+    }
+  ]
+}

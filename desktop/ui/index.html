@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RealDEX</title>
+  <link rel="stylesheet" href="./tokens.css">
+  <link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <header class="app-bar">
+    <span class="app-brand">RealDEX</span>
+    <nav class="app-tabs" role="tablist" aria-label="画面">
+      <button type="button" class="app-tab" role="tab" data-tab="swap" aria-selected="true" aria-controls="view-swap">交換</button>
+      <button type="button" class="app-tab" role="tab" data-tab="wallet" aria-selected="false" aria-controls="view-wallet">ウォレット</button>
+    </nav>
+    <button type="button" class="app-wallet-chip" id="wallet-chip">ウォレット</button>
+  </header>
+  <main class="app-main">
+    <section class="view" id="view-swap" role="tabpanel" aria-label="交換・ブリッジ"><div id="swap-view-root"></div></section>
+    <section class="view" id="view-wallet" role="tabpanel" aria-label="ウォレット" hidden><div id="wallet-view-root"></div></section>
+  </main>
+  <script type="module" src="./main.mjs"></script>
+</body>
+</html>
